@@ -1,0 +1,128 @@
+namespace btelemetry
+
+pub struct ToolStats {
+    pub name: str,
+    pub calls: u64 = 0,
+    pub errors: u64 = 0,
+    pub total_us: u64 = 0,
+    pub p50_us: u64 = 0,
+    pub p95_us: u64 = 0,
+    pub p50_rss_kb: u64 = 0,
+    pub max_rss_kb: u64 = 0,
+    pub total_out_bytes: u64 = 0,
+    pub total_est_tokens: u64 = 0,
+}
+
+pub struct StatsSummary {
+    pub total_calls: u64 = 0,
+    pub total_errors: u64 = 0,
+    pub total_us: u64 = 0,
+    pub total_out_bytes: u64 = 0,
+    pub total_est_tokens: u64 = 0,
+    pub by_tool: Vec<ToolStats> = [],
+    pub by_project: Vec<ToolStats> = [],
+    pub malformed_lines: u64 = 0,
+    pub log_bytes: u64 = 0,
+}
+
+priv struct Samples {
+    stats: ToolStats,
+    times: Vec<u64> = [],
+    rss: Vec<u64> = [],
+}
+
+priv struct Groups {
+    index: Map<str, u64>,
+    rows: Vec<Samples> = [],
+}
+
+priv fn add_sample(mut row: Samples, event: TelemetryEvent) {
+    row.times.push(event.us)
+    row.rss.push(event.rss_kb)
+    row.stats.calls += 1
+    if event.exit != 0 { row.stats.errors += 1 }
+    row.stats.total_us = row.stats.total_us.saturating_add(event.us)
+    row.stats.total_out_bytes = row.stats.total_out_bytes.saturating_add(event.out_bytes)
+    row.stats.total_est_tokens = row.stats.total_est_tokens.saturating_add(event.est_tokens)
+}
+
+priv fn group(mut g: Groups, key: str, event: TelemetryEvent) {
+    let i = g.index.get(key) ?? g.rows.len()
+    if i == g.rows.len() {
+        g.index.insert(key.clone(), i)
+        g.rows.push(Samples { stats: ToolStats { name: key.clone() } })
+    }
+    add_sample(mut g.rows[i], event)
+}
+
+priv fn summarize(move g: Groups) -> Vec<ToolStats> {
+    let out = Vec.with_capacity<ToolStats>(g.rows.len())
+    for row in move g.rows {
+        row.times.sort()
+        row.rss.sort()
+        let n = row.stats.calls
+        // Nearest rank, using zero-based indices for nonempty groups.
+        row.stats.p50_us = row.times[(n - 1) / 2]
+        row.stats.p95_us = row.times[n - 1 - n / 20]
+        row.stats.p50_rss_kb = row.rss[(n - 1) / 2]
+        row.stats.max_rss_kb = row.rss[n - 1]
+        out.push(move row.stats)
+    }
+    move out
+}
+
+priv struct Window { since: i64, until: i64, tool: str, project: str }
+
+priv fn parse_line(raw: [u8]) -> Option<TelemetryEvent> {
+    if raw.len() == 0 || raw.len() >= 256 { return .None }
+    let text = std.text.from_utf8_slice(raw) ?? return .None
+    let e = std.json.decode<TelemetryEvent>(text) ?? return .None
+    if e.tool.is_empty() || label(e.tool) != e.tool || label(e.cmd) != e.cmd ||
+        e.project.len() > 64 || basename(e.project) != e.project { return .None }
+    .Some(move e)
+}
+
+priv fn read_log(path: str, window: Window, mut total: StatsSummary, mut tools: Groups, mut projects: Groups)
+    needs { std.sys.Fs }
+{
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, LOG_CAP + 65536) ?? return
+    total.log_bytes += data.len()
+    let pos = 0u64
+    while pos < data.len() {
+        let end = std.bytes.find_byte(data, pos, data.len(), 10)
+        let parsed = parse_line(data.view_range(pos, end))
+        pos = end + 1
+        let .Some(e) = parsed else {
+            total.malformed_lines += 1
+            continue
+        }
+        if e.ts < window.since || e.ts > window.until ||
+            (!window.tool.is_empty() && e.tool != window.tool) ||
+            (!window.project.is_empty() && e.project != window.project) { continue }
+        total.total_calls += 1
+        if e.exit != 0 { total.total_errors += 1 }
+        total.total_us = total.total_us.saturating_add(e.us)
+        total.total_out_bytes = total.total_out_bytes.saturating_add(e.out_bytes)
+        total.total_est_tokens = total.total_est_tokens.saturating_add(e.est_tokens)
+        group(mut tools, e.tool, e)
+        group(mut projects, e.project, e)
+    }
+}
+
+pub fn load_stats(path: str, days: u64, filter_tool: str, filter_project: str, now_ts: i64) -> StatsSummary
+    needs { std.sys.Fs }
+{
+    let total = StatsSummary {}
+    if path.is_empty() { return move total }
+    let seconds = days.saturating_mul(86400)
+    let since = if days == 0 || seconds > std.i64.MAX.to_u64() { std.i64.MIN }
+        else { now_ts.saturating_sub(seconds.to_i64()) }
+    let window = Window { since, until: now_ts, tool: filter_tool.clone(), project: filter_project.clone() }
+    let tools = Groups { index: Map.new() }
+    let projects = Groups { index: Map.new() }
+    read_log("$path.1", window, mut total, mut tools, mut projects)
+    read_log(path, window, mut total, mut tools, mut projects)
+    total.by_tool = summarize(move tools)
+    total.by_project = summarize(move projects)
+    move total
+}

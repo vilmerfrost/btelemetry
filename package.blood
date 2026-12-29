@@ -1,0 +1,13 @@
+Package {
+    name: "btelemetry"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs]
+    test_caps: [.Stdio]
+    ffi: Ffi {
+        symbols: ["btelemetry_peak_rss_kb", "getcwd"]
+        common: Link {
+            c_sources: ["src/rss.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+        }
+    }
+}

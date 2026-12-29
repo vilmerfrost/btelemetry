@@ -1,0 +1,164 @@
+namespace btelemetry
+
+pub shareable extern service TelemetrySys {
+    fn rss() -> u64 = "btelemetry_peak_rss_kb";
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
+}
+
+pub fn peak_rss_kb() -> u64 needs { TelemetrySys } {
+    TelemetrySys.rss()
+}
+
+pub struct Span {
+    pub tool: str,
+    pub cmd: str,
+    pub start_ns: i64,
+    pub out_bytes: u64,
+}
+
+@derive(std.Json)
+pub struct TelemetryEvent {
+    pub ts: i64,
+    pub tool: str,
+    pub cmd: str,
+    pub project: str,
+    pub us: u64,
+    pub rss_kb: u64,
+    pub out_bytes: u64,
+    pub est_tokens: u64,
+    pub exit: u8,
+}
+
+// Defense in depth for misplaced credentials. Labels must still be constants.
+priv fn sensitive(value: str) -> bool {
+    value.contains("@") || (value.len() >= 20 && (value.contains("ghp_") ||
+        value.contains("github_pat_") || value.starts_with("sk-") ||
+        value.contains("xoxb-") || value.contains("AKIA")))
+}
+
+priv fn label(value: str) -> str {
+    if value.is_empty() || value.len() > 32 || sensitive(value) { return "" }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= 97 && c <= 122 { continue }
+        if i == 0 || !((c >= 48 && c <= 57) || c == 45 || c == 95) { return "" }
+    }
+    value.clone()
+}
+
+pub fn begin(tool: str, cmd: str) -> Span needs { std.sys.Clock } {
+    Span { tool: label(tool), cmd: label(cmd), start_ns: std.sys.Clock.now().to_i64(), out_bytes: 0 }
+}
+
+pub fn add_out_bytes(mut s: Span, n: u64) {
+    s.out_bytes = s.out_bytes.saturating_add(n)
+}
+
+pub fn count_str(mut s: Span, text: str) {
+    add_out_bytes(mut s, text.len())
+}
+
+@inline
+pub fn emit_out(mut s: Span, text: str, write: |str| -> () fails E) fails E {
+    write(text)?
+    count_str(mut s, text)
+}
+
+priv fn basename(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if sensitive(name) { return "" }
+    let out = std.bytes.Bytes.with_capacity(64)
+    for c in name.chars() {
+        if out.len() == 64 { break }
+        let safe = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+            (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95
+        out.push_byte(if safe { c.to_u8() } else { 95u8 })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn detect_project(cwd: str) -> str needs { std.sys.Fs } {
+    if cwd.is_empty() { return "" }
+    let base = if cwd.starts_with("/") { std.path.normalize(cwd) } else { std.sys.Fs.resolve(cwd) ?? "" }
+    project_at(base)
+}
+
+priv fn project_at(base: str) -> str needs { std.sys.Fs } {
+    let end = base.len()
+    while end > 1 {
+        let p = base[0..end]
+        let marker = try std.sys.Fs.stat("$p/.git")
+        if marker is .Ok(st) {
+            if st.kind is .File || st.kind is .Dir { return basename(p) }
+        }
+        end = std.bytes.rfind_byte(p, 47) ?? 0
+    }
+    basename(base)
+}
+
+pub fn default_log_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODTOOLS_TELEMETRY_FILE") is .Some(path) { return path.clone() }
+    let base = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+    if base.is_empty() {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if home.is_empty() { return "" }
+        base = std.path.join(home, ".cache")
+    }
+    std.path.join(base, "bloodtools/telemetry.jsonl")
+}
+
+pub fn finish(s: Span, exit_code: u8)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    finish_with_bytes(s, s.out_bytes, exit_code)
+}
+
+pub fn finish_with_bytes(s: Span, out_bytes: u64, exit_code: u8)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    let start = std.num.max(s.start_ns, 0).to_u64()
+    let us = std.sys.Clock.now().saturating_sub(start) / 1000
+    record_call(s.tool, s.cmd, us, out_bytes, exit_code)
+}
+
+pub fn record_call(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    if (std.sys.Env.var("BLOODTOOLS_TELEMETRY") ?? "") == "0" ||
+        (std.sys.Env.var("BLOODTOOLS_NO_TELEMETRY") ?? "") == "1" { return }
+    let path = default_log_path()
+    let name = label(tool)
+    if path.is_empty() || name.is_empty() { return }
+    let cwd = current_dir()
+    if cwd.is_empty() { return }
+    let project = if cwd == (std.sys.Env.var("HOME") ?? "") { "" } else { project_at(cwd) }
+    let event = TelemetryEvent {
+        ts: std.sys.Clock.wall().ns / 1000000000, tool: move name, cmd: label(cmd),
+        project: move project, us, rss_kb: peak_rss_kb(), out_bytes,
+        est_tokens: out_bytes / 4 + if out_bytes % 4 == 0 { 0u64 } else { 1u64 },
+        exit: exit_code,
+    }
+    let line = std.json.encode(event)
+    // Keep every numeric field intact even for synthetic u64 maxima.
+    if line.len() > 254 {
+        let keep = event.project.len().saturating_sub(line.len() - 254)
+        event.project = event.project[0..keep].clone()
+        line = std.json.encode(event)
+        if line.len() > 254 {
+            event.cmd = ""
+            line = std.json.encode(event)
+        }
+    }
+    line.push("\n")
+    if line.len() < 256 {
+        try { append_line(path, line)? }
+        catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }
+    }
+}
+
+// getcwd already returns a physical absolute path. Avoid resolving each parent again.
+priv fn current_dir() -> str needs { TelemetrySys } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    if TelemetrySys.getcwd(mut buf.slice_mut(0, 4096)) == 0 { return "" }
+    buf.to_str_range(0, std.bytes.find_byte(buf, 0, buf.len(), 0)) ?? ""
+}

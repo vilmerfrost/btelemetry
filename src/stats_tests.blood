@@ -1,0 +1,85 @@
+namespace btelemetry
+
+priv fn sample(tool: str, project: str, ts: i64, us: u64, rss: u64, exit: u8) -> str {
+    let line = std.json.encode(TelemetryEvent {
+        ts, tool: tool.clone(), project: project.clone(), cmd: "run", us, rss_kb: rss,
+        out_bytes: 9, est_tokens: 3, exit,
+    })
+    line.push("\n")
+    move line
+}
+
+test "nearest ranks over both generations with independent RSS order" {
+    provide { std.sys.MemFs } {
+        let a = ""
+        let b = ""
+        for i in 1u64..=20 {
+            let line = sample("btest", "sample", 100, i, 101 - i, if i == 7 { 1u8 } else { 0u8 })
+            if i % 2 == 0 { a.push(line) } else { b.push(line) }
+        }
+        std.sys.write_text("log", a)?
+        std.sys.write_text("log.1", b)?
+        let s = load_stats("log", 0, "", "", 100)
+        assert s.total_calls == 20 && s.total_errors == 1 && s.total_us == 210
+        assert s.log_bytes == a.len() + b.len() && s.malformed_lines == 0
+        assert s.total_out_bytes == 180 && s.total_est_tokens == 60
+        assert s.by_tool.len() == 1 && s.by_project.len() == 1
+        let t = s.by_tool[0]
+        assert t.name == "btest" && t.calls == 20 && t.errors == 1
+        assert t.p50_us == 10 && t.p95_us == 19 && t.total_us == 210
+        assert t.p50_rss_kb == 90 && t.max_rss_kb == 100
+        assert t.total_out_bytes == 180 && t.total_est_tokens == 60
+        assert s.by_project[0].name == "sample" && s.by_project[0].p95_us == 19
+    }
+}
+
+test "filters intersect and include exact day boundary" {
+    provide { std.sys.MemFs } {
+        let lines = sample("btest", "a", 9, 1, 20, 1)
+        lines.push(sample("btest", "a", 10, 2, 31, 0))
+        lines.push(sample("bgit", "a", 86410, 4, 26, 0))
+        lines.push(sample("btest", "b", 20, 8, 24, 1))
+        lines.push(sample("btest", "b", 86411, 16, 29, 0))
+        std.sys.write_text("log", lines)?
+        assert load_stats("log", 0, "", "", 86410).total_us == 15
+        assert load_stats("log", 1, "", "", 86410).total_us == 14
+        assert load_stats("log", 1, "btest", "", 86410).total_us == 10
+        assert load_stats("log", 1, "", "a", 86410).total_us == 6
+        let s = load_stats("log", 1, "btest", "a", 86410)
+        assert s.total_calls == 1 && s.total_us == 2 && s.total_errors == 0
+        assert s.by_project[0].p50_rss_kb == 31 && s.by_tool[0].p95_us == 2
+        assert load_stats("log", std.u64.MAX, "other", "", 86410).by_tool.is_empty()
+    }
+}
+
+test "malformed and binary lines do not poison neighbors" {
+    provide { std.sys.MemFs } {
+        assert load_stats("log", 0, "", "", 100).total_calls == 0
+        let data = std.bytes.Bytes.new()
+        data.push_str(sample("btest", "a", 99, 3, 10, 0))
+        data.push_str("{}\nnot json\n")
+        data.push_byte(255)
+        data.push_str("\n")
+        data.push_str(sample("btest", "a", 100, 4, 10, 1))
+        data.push_str("{")
+        std.sys.Fs.write("log.1", std.bytes.Bytes.into_vec(move data))?
+        let s = load_stats("log", 0, "", "", 100)
+        assert s.total_calls == 2 && s.malformed_lines == 4 && s.total_errors == 1
+        assert s.total_us == 7
+    }
+}
+
+test "exact wire format and saturating totals" {
+    let row = TelemetryEvent {
+        ts: 1798537000, tool: "bgit", cmd: "commit", project: "my-repo",
+        us: 4120, rss_kb: 4208, out_bytes: 184, est_tokens: 46, exit: 0,
+    }
+    assert std.json.encode(row) == r#"{"ts":1798537000,"tool":"bgit","cmd":"commit","project":"my-repo","us":4120,"rss_kb":4208,"out_bytes":184,"est_tokens":46,"exit":0}"#
+    provide { std.sys.MemFs } {
+        let lines = sample("bgit", "a", 0, std.u64.MAX, 1, 0)
+        lines.push(sample("bgit", "a", 0, 7, 2, 0))
+        std.sys.write_text("log", lines)?
+        let s = load_stats("log", 0, "", "", 100)
+        assert s.total_us == std.u64.MAX && s.by_project[0].total_us == std.u64.MAX
+    }
+}

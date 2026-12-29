@@ -1,0 +1,239 @@
+namespace btelemetry
+
+test "peak RSS is in KiB" {
+    provide { std.sys.Host, TelemetrySys } {
+        let rss = peak_rss_kb()
+        std.sys.Stdio.eprintln("peak_rss_kb=$rss")
+        assert rss >= 500 && rss <= 2000000
+    }
+}
+
+test "count bytes including multibyte text and saturate" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let s = begin("btest", "run")
+        emit_out(mut s, "å\n") { text => std.sys.Stdio.write_out(text)? }
+        assert std.sys.Stdio.Capture.stdout_text()? == "å\n"
+        assert s.out_bytes == 3
+        count_str(mut s, "1234")
+        assert s.out_bytes == 7
+        add_out_bytes(mut s, std.u64.MAX)
+        assert s.out_bytes == std.u64.MAX
+    }
+}
+
+test "cache path precedence and missing home" {
+    provide { std.sys.Env.Test } {
+        assert default_log_path().is_empty()
+        std.sys.Env.Test.set("HOME", "/base")
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "")
+        assert default_log_path() == "/base/.cache/bloodtools/telemetry.jsonl"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+        assert default_log_path() == "/cache/bloodtools/telemetry.jsonl"
+        std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", "events")
+        assert default_log_path() == "events"
+    }
+}
+
+test "nested repository directory and linked worktree marker" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let here = tmp.join("root/a/b")?
+        std.sys.Fs.make_dir_all(here)?
+        assert detect_project(here) == "b"
+        std.sys.Fs.make_dir_all(tmp.join("root/.git")?)?
+        assert detect_project(here) == "root"
+        std.sys.write_text(tmp.join("root/a/.git")?, "gitdir: ../elsewhere")?
+        assert detect_project("$here/") == "a"
+    }
+}
+
+test "project and command privacy" {
+    provide { std.sys.MemFs } {
+        assert detect_project("/x/a b+c/") == "a_b_c"
+        assert detect_project("/x/a@b/").is_empty()
+        assert detect_project("/x/åñ") == "__"
+        assert detect_project("/").is_empty()
+        assert detect_project("/01234567890123456789012345678901234567890123456789012345678901234").len() == 64
+        for bad in ["--secret", "-x", "flag=value", "config.json", "/file", "a b", "a\nb"] {
+            assert label(bad).is_empty()
+        }
+        assert label("bdiff-live") == "bdiff-live"
+    }
+}
+
+test "finish appends compact private JSONL and explicit bytes replace the count" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("cache/events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            let s = begin("bgit", "commit")
+            count_str(mut s, "hello")
+            finish(s, 7)
+            finish_with_bytes(s, 184, 0)
+            record_call("btest", "--bad", 19, std.u64.MAX, 255)
+        }
+        assert (std.sys.Fs.stat(path)?.mode & 4095u16) == 384u16
+        let text = std.sys.Fs.read_text(path)?
+        assert text.ends_with("\n")
+        let lines = text.trim().split("\n")
+        assert lines.len() == 3
+        for line in lines { assert line.len() + 1 < 256 }
+        let e = std.json.decode<TelemetryEvent>(lines[0])?
+        assert e.tool == "bgit" && e.cmd == "commit" && e.exit == 7
+        assert e.ts > 0 && e.rss_kb > 0 && e.out_bytes == 5 && e.est_tokens == 2
+        assert e.project == detect_project(std.sys.Fs.resolve(".")?)
+        let e2 = std.json.decode<TelemetryEvent>(lines[1])?
+        assert e2.out_bytes == 184 && e2.est_tokens == 46
+        let e3 = std.json.decode<TelemetryEvent>(lines[2])?
+        assert e3.us == 19 && e3.cmd == "" && e3.est_tokens == 4611686018427387904
+    }
+}
+
+test "either opt out prevents filesystem creation" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY", "0")
+            finish(begin("btest", ""), 0)
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY", "1")
+            std.sys.Env.Test.set("BLOODTOOLS_NO_TELEMETRY", "1")
+            finish(begin("btest", ""), 0)
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "links and directories are never telemetry targets" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let target = tmp.join("original")?
+        std.sys.write_text(target, "keep")?
+        std.sys.Fs.symlink(target, path)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            finish(begin("btest", "run"), 0)
+            assert (try reset_log(path)).is_err()
+            assert load_stats(path, 0, "", "", 10).log_bytes == 0
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.symlink(target, "$path.1")?
+            std.sys.write_text(path, "current")?
+            assert (try reset_log(path)).is_err()
+            assert std.sys.Fs.read_text(path)? == "current"
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", tmp.path())
+            finish(begin("btest", "run"), 1)
+        }
+        assert std.sys.Fs.read_text(target)? == "keep"
+    }
+}
+
+test "rotation replaces one backup and reset is idempotent" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        std.sys.write_text("$path.1", "old")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.truncate(fd, LOG_CAP)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            finish(begin("btest", "run"), 0)
+        }
+        assert std.sys.Fs.stat("$path.1")?.len == LOG_CAP
+        assert std.sys.Fs.stat(path)?.len < 256
+        assert std.json.decode<TelemetryEvent>(std.sys.Fs.read_text(path)?)?.cmd == "run"
+        assert !std.sys.Fs.exists("$path.2")?
+        reset_log(path)?
+        reset_log(path)?
+        assert !std.sys.Fs.exists(path)? && !std.sys.Fs.exists("$path.1")?
+    }
+}
+
+test "500 finish calls persist 500 events" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let times = Vec.with_capacity<u64>(500)
+        let env = std.sys.EnvMap.from([("BLOODTOOLS_TELEMETRY_FILE", path.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            for _ in 0..500 {
+                let s = begin("bgit", "commit")
+                let start = std.sys.Clock.now()
+                finish(s, 0)
+                times.push(std.sys.Clock.now() - start)
+            }
+        }
+        times.sort()
+        let stats = load_stats(path, 0, "", "", std.i64.MAX)
+        assert stats.total_calls == 500 && stats.malformed_lines == 0
+        std.sys.Stdio.eprintln("finish writes=500 median_ns=${(times[249] + times[250]) / 2} p95_ns=${times[474]}")
+    }
+}
+
+test "failed writes do not increase stdout bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.BrokenPipe } {
+        let span = begin("bgit", "help")
+        let result = try {
+            emit_out(mut span, "hello") { text => std.sys.Stdio.write_out(text)? }
+        }
+        assert result.is_err()
+        assert span.out_bytes == 0
+    }
+}
+
+test "rotation refuses a linked backup and never splits the last record" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let target = tmp.join("original")?
+        std.sys.write_text(target, "untouched")?
+        std.sys.Fs.symlink(target, "$path.1")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.Fs.truncate(fd, LOG_CAP - 1)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            finish(begin("btest", "run"), 0)
+            assert std.sys.Fs.stat(path)?.len == LOG_CAP - 1
+            assert std.sys.Fs.read_text(target)? == "untouched"
+            std.sys.Fs.remove("$path.1")?
+            finish(begin("btest", "run"), 0)
+            assert std.sys.Fs.stat("$path.1")?.len == LOG_CAP - 1
+            assert std.sys.Fs.stat(path)?.len < 256
+        }
+    }
+}
+
+test "mode repair, hard links and untrusted public fields" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close(move fd)?
+        std.os.fchmod(fd.borrow().raw_fd(), 420u32)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            let s = begin("btest", "run")
+            s.cmd = "/private/argument"
+            finish(s, 1)
+            assert (std.sys.Fs.stat(path)?.mode & 4095u16) == 384u16
+            let line = std.sys.Fs.read_text(path)?
+            assert std.json.decode<TelemetryEvent>(line)?.cmd.is_empty()
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(tmp.join("alias")?))?
+            finish(s, 2)
+            assert std.sys.Fs.read_text(path)? == line
+            assert (try reset_log(path)).is_err()
+        }
+    }
+}
