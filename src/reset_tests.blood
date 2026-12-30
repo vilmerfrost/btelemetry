@@ -1,0 +1,71 @@
+namespace btelemetry
+
+priv fn line_of(tool: str, ts: i64) -> str {
+    event_line(TelemetryEvent {
+        ts, tool: tool.clone(), cmd: "run", project: "demo", us: 1, rss_kb: 1, out_bytes: 0, est_tokens: 0, exit: 0,
+    })
+}
+
+test "selective resets keep every other byte and stay private" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let a = line_of("bgit", 10)
+        let b = line_of("bcode", 20)
+        let c = line_of("bgit", 30)
+        std.sys.write_text("$path.1", "$a${b}not json\n")?
+        std.sys.write_text(path, "$b\n$c{\"tail\"")?
+        assert reset_tool(path, "bview")? == 0
+        assert std.sys.Fs.read_text(path)? == "$b\n$c{\"tail\""
+        assert reset_tool(path, "bgit")? == 2
+        assert std.sys.Fs.read_text("$path.1")? == "${b}not json\n"
+        assert std.sys.Fs.read_text(path)? == "$b\n{\"tail\""
+        assert (std.sys.Fs.stat(path)?.mode & 4095u16) == 384u16
+        assert (std.sys.Fs.stat("$path.1")?.mode & 4095u16) == 384u16
+        assert reset_tool(path, "bgit")? == 0
+        // No staging file is left behind.
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "the cutoff itself survives and an emptied log still works" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        std.sys.write_text(path, "${line_of("bgit", 10)}${line_of("bgit", 20)}${line_of("bgit", 30)}")?
+        assert reset_before(path, 20)? == 1
+        assert std.sys.Fs.read_text(path)? == "${line_of("bgit", 20)}${line_of("bgit", 30)}"
+        assert !std.sys.Fs.exists("$path.1")?
+        assert reset_before(path, std.i64.MAX)? == 2
+        assert std.sys.Fs.stat(path)?.len == 0
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            finish(begin("bgit", "log"), 0)
+        }
+        assert load_stats(path, 0, "", "", std.i64.MAX).total_calls == 1
+    }
+}
+
+test "selective resets refuse links, bad names and empty paths" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let target = tmp.join("original")?
+        assert reset_tool(path, "bgit")? == 0 && reset_before(path, 99)? == 0
+        let text = line_of("bgit", 10)
+        std.sys.write_text(target, text)?
+        std.sys.Fs.symlink(target, path)?
+        assert (try reset_tool(path, "bgit")).is_err() && (try reset_before(path, 99)).is_err()
+        std.sys.Fs.remove(path)?
+        // A bad backup stops the reset before it changes the current log.
+        std.sys.write_text(path, text)?
+        std.sys.Fs.symlink(target, "$path.1")?
+        assert (try reset_tool(path, "bgit")).is_err()
+        assert std.sys.Fs.read_text(path)? == text && std.sys.Fs.read_text(target)? == text
+        for bad in ["", "Bgit", "a b", "--tool"] { assert (try reset_tool(target, bad)).is_err() }
+        assert (try reset_tool("", "bgit")).is_err() && (try reset_before("", 9)).is_err()
+    }
+}

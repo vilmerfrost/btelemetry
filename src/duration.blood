@@ -1,0 +1,25 @@
+namespace btelemetry
+
+/// Seconds in a span such as `30m`, `2h`, `24h`, `7d` or `1w`. The unit is required,
+/// so a bare number can never mean the wrong one. Zero fails, as it selects nothing.
+pub fn parse_duration(text: str) -> i64 fails { std.Malformed } {
+    let raw: [u8] = text
+    if raw.len() < 2 { fail std.Malformed { at: raw.len() } }
+    let last = raw.len() - 1
+    let unit = match raw[last] {
+        's' => 1u64,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86400,
+        'w' => 604800,
+        _ => fail std.Malformed { at: last },
+    }
+    let count = 0u64
+    for i in 0..last {
+        if !is_digit(raw[i]) { fail std.Malformed { at: i } }
+        count = count.saturating_mul(10).saturating_add((raw[i] - '0').to_u64())
+    }
+    let seconds = count.saturating_mul(unit)
+    if seconds == 0 || seconds > std.i64.MAX.to_u64() { fail std.Malformed { at: 0 } }
+    seconds.to_i64()
+}

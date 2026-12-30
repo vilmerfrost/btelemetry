@@ -13,6 +13,53 @@ pub struct ToolStats {
     pub total_est_tokens: u64 = 0,
 }
 
+pub struct CmdStats {
+    pub tool: str,
+    pub cmd: str,
+    pub calls: u64,
+    pub errors: u64,
+    pub total_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+}
+
+@derive(Copy)
+pub struct ExitCount { pub exit: u8, pub calls: u64 }
+
+/// A command with at least one failure. `calls` includes the successes, so the rate
+/// stays true under `errors_only`.
+pub struct ErrorStats {
+    pub tool: str,
+    pub cmd: str,
+    pub calls: u64,
+    pub errors: u64,
+    pub error_rate_pct: f64,
+    pub exits: Vec<ExitCount>,
+}
+
+pub struct FailureCount { pub tool: str, pub cmd: str, pub exit: u8, pub calls: u64 }
+
+/// One model or account. The empty name holds the calls without attribution.
+pub struct AttributionStats {
+    pub name: str,
+    pub calls: u64,
+    pub successes: u64,
+    pub errors: u64,
+    pub success_rate_pct: f64,
+    pub error_rate_pct: f64,
+    pub total_us: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub total_out_bytes: u64,
+    pub total_est_tokens: u64,
+    pub shim_blood_calls: u64,
+    pub shim_fallbacks: u64,
+    /// `.None` without shim traffic, and under a `tool` or `errors_only` filter, which
+    /// would hide one side of the ratio.
+    pub shim_hit_rate_pct: Option<f64>,
+}
+
+@derive(std.Default)
 pub struct StatsSummary {
     pub total_calls: u64 = 0,
     pub total_errors: u64 = 0,
@@ -23,106 +70,379 @@ pub struct StatsSummary {
     pub by_project: Vec<ToolStats> = [],
     pub malformed_lines: u64 = 0,
     pub log_bytes: u64 = 0,
+    pub by_cmd: Vec<CmdStats> = [],
+    pub by_error: Vec<ErrorStats> = [],
+    pub top_failures: Vec<FailureCount> = [],
+    pub by_model: Vec<AttributionStats> = [],
+    pub by_account: Vec<AttributionStats> = [],
 }
 
-priv struct Samples {
-    stats: ToolStats,
-    times: Vec<u64> = [],
-    rss: Vec<u64> = [],
+/// Filters intersect. An empty string, zero or `.None` selects everything.
+pub struct StatsQuery {
+    /// Days before `now_ts`. Combines with `since_ts`: the later start wins.
+    pub days: u64 = 0,
+    pub since_ts: Option<i64> = .None,
+    /// Defaults to `now_ts`. Both bounds are inclusive.
+    pub until_ts: Option<i64> = .None,
+    pub tool: str = "",
+    pub project: str = "",
+    pub model: str = "",
+    pub account: str = "",
+    pub provider: str = "",
+    pub errors_only: bool = false,
+    /// Skips the projects that `is_tmp_project` names.
+    pub exclude_tmp: bool = false,
+    /// Rows to keep in each breakdown, busiest first. The totals still cover all calls.
+    pub top_n: u64 = 0,
 }
 
+/// Scratch directories that tools create and delete: `tmp*`, `bmerge-testcopy-*`
+/// and `amem-summary-*`.
+pub fn is_tmp_project(name: str) -> bool { is_tmp(name) }
+
+priv fn is_tmp(raw: [u8]) -> bool {
+    std.bytes.starts_with(raw, "tmp") || std.bytes.starts_with(raw, "bmerge-testcopy-") ||
+        std.bytes.starts_with(raw, "amem-summary-")
+}
+
+// How a call relates to the shims: Blood answered it, a stock tool did, or Blood tried
+// first and the shim then passed the call on.
+@derive(Copy, Eq)
+priv enum Route { Other, Blood, Fallback, Retried }
+
+// Each call is stored once. All groupings share these samples.
+@derive(Copy)
+priv struct Sample {
+    us: u64, rss_kb: u64,
+    tool: u32, project: u32, cmd: u32, model: u32, account: u32,
+    route: Route,
+}
+
+priv struct Tally {
+    seen: u64 = 0,
+    calls: u64 = 0,
+    errors: u64 = 0,
+    total_us: u64 = 0,
+    out_bytes: u64 = 0,
+    est_tokens: u64 = 0,
+    max_rss_kb: u64 = 0,
+    exits: Vec<ExitCount> = [],
+}
+
+// Keys are never removed, so an entry index is also the row index.
 priv struct Groups {
-    index: Map<str, u64>,
-    rows: Vec<Samples> = [],
+    index: Map<Vec<u8>, ()> = Map.new(),
+    rows: Vec<Tally> = [],
 }
 
-priv fn add_sample(mut row: Samples, event: TelemetryEvent) {
-    row.times.push(event.us)
-    row.rss.push(event.rss_kb)
-    row.stats.calls += 1
-    if event.exit != 0 { row.stats.errors += 1 }
-    row.stats.total_us = row.stats.total_us.saturating_add(event.us)
-    row.stats.total_out_bytes = row.stats.total_out_bytes.saturating_add(event.out_bytes)
-    row.stats.total_est_tokens = row.stats.total_est_tokens.saturating_add(event.est_tokens)
-}
-
-priv fn group(mut g: Groups, key: str, event: TelemetryEvent) {
-    let i = g.index.get(key) ?? g.rows.len()
-    if i == g.rows.len() {
-        g.index.insert(key.clone(), i)
-        g.rows.push(Samples { stats: ToolStats { name: key.clone() } })
+priv fn row_of(mut g: Groups, key: [u8]) -> u32 {
+    let i = std.Map.index_of_slice<u8, ()>(g.index, key) ?? {
+        g.index.insert(key.to_vec(), ())
+        g.rows.push(Tally {})
+        return (g.rows.len() - 1).to_u32()
     }
-    add_sample(mut g.rows[i], event)
+    i.to_u32()
 }
 
-priv fn summarize(move g: Groups) -> Vec<ToolStats> {
+priv fn add_call(mut t: Tally, row: Row) {
+    t.calls += 1
+    if row.exit != 0 { t.errors += 1 }
+    t.total_us = t.total_us.saturating_add(row.us)
+    t.out_bytes = t.out_bytes.saturating_add(row.out_bytes)
+    t.est_tokens = t.est_tokens.saturating_add(row.est_tokens)
+    t.max_rss_kb = std.num.max(t.max_rss_kb, row.rss_kb)
+}
+
+priv fn add_exit(mut exits: Vec<ExitCount>, exit: u8) {
+    for i in 0..exits.len() {
+        if exits[i].exit == exit { exits[i].calls += 1; return }
+    }
+    exits.push(ExitCount { exit, calls: 1 })
+}
+
+// A Blood attempt that a shim may still reject, chained to the previous one with its key.
+@derive(Copy)
+priv struct Probe { sample: u64, ts: i64, us: u64, previous: u64 }
+
+priv struct Scan {
+    total: StatsSummary = StatsSummary {},
+    samples: Vec<Sample> = [],
+    tools: Groups = Groups {},
+    projects: Groups = Groups {},
+    cmds: Groups = Groups {},
+    models: Groups = Groups {},
+    accounts: Groups = Groups {},
+    key: std.bytes.Bytes = std.bytes.Bytes.new(),
+    probes: Vec<Probe> = [],
+    // `latest` holds the one-based last open probe for each fallback label and project.
+    heads: Map<Vec<u8>, ()> = Map.new(),
+    latest: Vec<u64> = [],
+}
+
+// The fallback label that the shims log when they reject this Blood call, or "".
+priv fn retry_label(row: Row) -> str {
+    let unanswered = row.out_bytes == 0 && (row.exit == 2 || row.exit == 4)
+    if std.bytes.eq(row.tool, "bgit") {
+        if std.bytes.eq(row.cmd, "status") { return "git-fallback:status" }
+        if std.bytes.eq(row.cmd, "changed-files") || std.bytes.eq(row.cmd, "diff-stat") { return "git-fallback:diff" }
+        if std.bytes.eq(row.cmd, "merge-base") { return "git-fallback:merge-base" }
+        // A successful rev-parse can be a rejected `branch --show-current`.
+        if std.bytes.eq(row.cmd, "rev-parse") && row.exit == 0 { return "git-fallback:branch" }
+        if std.bytes.eq(row.cmd, "rev-parse") && unanswered { return "git-fallback:rev-parse" }
+        if std.bytes.eq(row.cmd, "add") && (unanswered || row.exit == 3) { return "git-fallback:add" }
+        if std.bytes.eq(row.cmd, "init") && (unanswered || row.exit == 3) { return "git-fallback:init" }
+    } else if std.bytes.eq(row.tool, "bjq") {
+        if std.bytes.eq(row.cmd, "query") && row.exit != 0 && row.exit != 1 && row.exit != 4 { return "jq-fallback:retry" }
+    } else if std.bytes.eq(row.tool, "btest") {
+        if std.bytes.eq(row.cmd, "pytest") && (row.exit == 2 || row.exit == 78) { return "pytest-fallback:other" }
+    } else if std.bytes.eq(row.tool, "bcode") && std.bytes.eq(row.cmd, "search") { return "rg-fallback:other" }
+    ""
+}
+
+priv fn probe_key(mut key: std.bytes.Bytes, name: [u8], project: [u8]) {
+    key.clear()
+    key.push_bytes(name)
+    key.push_byte(' ')
+    key.push_bytes(project)
+}
+
+// Classifies a call. A fallback also reclassifies the latest Blood attempt with the same
+// label and project that ran within its own time span.
+priv fn route_of(mut s: Scan, row: Row) -> Route {
+    if std.bytes.eq(row.tool, "bshim") {
+        if !is_fallback(row.cmd) { return .Other }
+        probe_key(mut s.key, row.cmd, row.project)
+        let since = row.ts.saturating_sub((row.us / 1000000).to_i64()).saturating_sub(1)
+        let head = std.Map.index_of_slice<u8, ()>(s.heads, s.key) ?? return .Fallback
+        let first = s.latest[head]
+        let at = first
+        while at > 0 {
+            let p = s.probes[at - 1]
+            if p.ts < since { break }
+            if s.samples[p.sample].route == .Blood && p.ts <= row.ts && p.us <= row.us {
+                s.samples[p.sample].route = .Retried
+                if at == first { s.latest[head] = p.previous }
+                break
+            }
+            at = p.previous
+        }
+        return .Fallback
+    }
+    let blood = std.bytes.eq(row.tool, "bgit") || std.bytes.eq(row.tool, "bcode") ||
+        std.bytes.eq(row.tool, "btest") || std.bytes.eq(row.tool, "bjq")
+    if !blood { return .Other }
+    let retry = retry_label(row)
+    if !retry.is_empty() {
+        probe_key(mut s.key, retry, row.project)
+        s.probes.push(Probe { sample: s.samples.len(), ts: row.ts, us: row.us, previous: 0 })
+        let newest = s.probes.len()
+        if (try std.Map.index_of_slice<u8, ()>(s.heads, s.key)) is .Ok(head) {
+            s.probes[newest - 1].previous = s.latest[head]
+            s.latest[head] = newest
+        } else {
+            s.heads.insert(s.key.view_of().to_vec(), ())
+            s.latest.push(newest)
+        }
+    }
+    .Blood
+}
+
+@derive(Copy)
+priv struct Window { since: i64, until: i64 }
+
+priv fn selected(row: Row, w: Window, q: StatsQuery) -> bool {
+    row.ts >= w.since && row.ts <= w.until &&
+        (q.tool.is_empty() || std.bytes.eq(row.tool, q.tool)) &&
+        (q.project.is_empty() || std.bytes.eq(row.project, q.project)) &&
+        (q.model.is_empty() || std.bytes.eq(row.model, q.model)) &&
+        (q.account.is_empty() || std.bytes.eq(row.account, q.account)) &&
+        (q.provider.is_empty() || std.bytes.eq(row.provider, q.provider)) &&
+        !(q.exclude_tmp && is_tmp(row.project))
+}
+
+priv fn add_row(mut s: Scan, row: Row, errors_only: bool) {
+    s.key.clear()
+    s.key.push_bytes(row.tool)
+    s.key.push_byte(' ')
+    s.key.push_bytes(row.cmd)
+    let cmd = row_of(mut s.cmds, s.key)
+    s.cmds.rows[cmd.to_u64()].seen += 1
+    if row.exit != 0 { add_exit(mut s.cmds.rows[cmd.to_u64()].exits, row.exit) }
+    if errors_only && row.exit == 0 { return }
+    let route = route_of(mut s, row)
+    let tool = row_of(mut s.tools, row.tool)
+    let project = row_of(mut s.projects, row.project)
+    let model = row_of(mut s.models, row.model)
+    let account = row_of(mut s.accounts, row.account)
+    add_call(mut s.cmds.rows[cmd.to_u64()], row)
+    add_call(mut s.tools.rows[tool.to_u64()], row)
+    add_call(mut s.projects.rows[project.to_u64()], row)
+    add_call(mut s.models.rows[model.to_u64()], row)
+    add_call(mut s.accounts.rows[account.to_u64()], row)
+    s.samples.push(Sample { us: row.us, rss_kb: row.rss_kb, tool, project, cmd, model, account, route })
+    s.total.total_calls += 1
+    if row.exit != 0 { s.total.total_errors += 1 }
+    s.total.total_us = s.total.total_us.saturating_add(row.us)
+    s.total.total_out_bytes = s.total.total_out_bytes.saturating_add(row.out_bytes)
+    s.total.total_est_tokens = s.total.total_est_tokens.saturating_add(row.est_tokens)
+}
+
+priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, LOG_CAP + 65536) ?? return
+    s.total.log_bytes += data.len()
+    let pos = 0u64
+    while pos < data.len() {
+        let end = std.bytes.find_byte(data, pos, data.len(), 10)
+        let raw = data.view_range(pos, end)
+        pos = end + 1
+        let plain = if has_escape(raw) { unescaped(raw) } else { "" }
+        let row = scan_row(if plain.is_empty() { raw } else { plain }) ?? {
+            s.total.malformed_lines += 1
+            continue
+        }
+        if selected(row, w, q) { add_row(mut s, row, q.errors_only) }
+    }
+}
+
+priv fn name_at(g: Groups, i: u64) -> str {
+    std.text.from_utf8_slice(g.index.keys_view()[i]) ?? ""
+}
+
+priv fn tool_rows(g: Groups, times: Vec<Ranks>, rss: Vec<Ranks>, top_n: u64) -> Vec<ToolStats> {
     let out = Vec.with_capacity<ToolStats>(g.rows.len())
-    for row in move g.rows {
-        row.times.sort()
-        row.rss.sort()
-        let n = row.stats.calls
-        // Nearest rank, using zero-based indices for nonempty groups.
-        row.stats.p50_us = row.times[(n - 1) / 2]
-        row.stats.p95_us = row.times[n - 1 - n / 20]
-        row.stats.p50_rss_kb = row.rss[(n - 1) / 2]
-        row.stats.max_rss_kb = row.rss[n - 1]
-        out.push(move row.stats)
+    for i in 0..g.rows.len() {
+        let t = g.rows[i]
+        out.push(ToolStats {
+            name: name_at(g, i), calls: t.calls, errors: t.errors, total_us: t.total_us,
+            p50_us: times[i].p50, p95_us: times[i].p95, p50_rss_kb: rss[i].p50, max_rss_kb: t.max_rss_kb,
+            total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens,
+        })
+    }
+    // Without a limit these two keep the first-seen order of version 0.1.0.
+    if top_n > 0 {
+        out.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.name.cmp(b.name)]))
+        out.truncate(top_n)
     }
     move out
 }
 
-priv struct Window { since: i64, until: i64, tool: str, project: str }
-
-priv fn parse_line(raw: [u8]) -> Option<TelemetryEvent> {
-    if raw.len() == 0 || raw.len() >= 256 { return .None }
-    let text = std.text.from_utf8_slice(raw) ?? return .None
-    let e = std.json.decode<TelemetryEvent>(text) ?? return .None
-    if e.tool.is_empty() || label(e.tool) != e.tool || label(e.cmd) != e.cmd ||
-        e.project.len() > 64 || basename(e.project) != e.project { return .None }
-    .Some(move e)
+// The first key that tells two rows apart decides their order.
+priv fn first_of(keys: [std.Ordering]) -> std.Ordering {
+    for key in keys { if key != .Equal { return key } }
+    .Equal
 }
 
-priv fn read_log(path: str, window: Window, mut total: StatsSummary, mut tools: Groups, mut projects: Groups)
-    needs { std.sys.Fs }
-{
-    let data = std.sys.Fs.read_regular_bounded_nofollow(path, LOG_CAP + 65536) ?? return
-    total.log_bytes += data.len()
-    let pos = 0u64
-    while pos < data.len() {
-        let end = std.bytes.find_byte(data, pos, data.len(), 10)
-        let parsed = parse_line(data.view_range(pos, end))
-        pos = end + 1
-        let .Some(e) = parsed else {
-            total.malformed_lines += 1
-            continue
+priv fn limit(top_n: u64) -> u64 { if top_n == 0 { std.u64.MAX } else { top_n } }
+
+priv fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 { 0.0 } else { part.to_f64() * 100.0 / whole.to_f64() }
+}
+
+priv fn split_cmd(g: Groups, i: u64) -> (str, str) {
+    let key = name_at(g, i)
+    let space = std.bytes.find_byte(key, 0, key.len(), ' ')
+    let tool = key[0..space].clone()
+    let cmd = key[space + 1..].clone()
+    (move tool, move cmd)
+}
+
+priv fn cmd_rows(mut total: StatsSummary, g: Groups, times: Vec<Ranks>, top_n: u64) {
+    for i in 0..g.rows.len() {
+        let t = g.rows[i]
+        let (tool, cmd) = split_cmd(g, i)
+        let errors = 0u64
+        for e in t.exits {
+            errors += e.calls
+            total.top_failures.push(FailureCount { tool: tool.clone(), cmd: cmd.clone(), exit: e.exit, calls: e.calls })
         }
-        if e.ts < window.since || e.ts > window.until ||
-            (!window.tool.is_empty() && e.tool != window.tool) ||
-            (!window.project.is_empty() && e.project != window.project) { continue }
-        total.total_calls += 1
-        if e.exit != 0 { total.total_errors += 1 }
-        total.total_us = total.total_us.saturating_add(e.us)
-        total.total_out_bytes = total.total_out_bytes.saturating_add(e.out_bytes)
-        total.total_est_tokens = total.total_est_tokens.saturating_add(e.est_tokens)
-        group(mut tools, e.tool, e)
-        group(mut projects, e.project, e)
+        if errors > 0 {
+            let exits = t.exits.clone()
+            exits.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.exit.cmp(b.exit)]))
+            total.by_error.push(ErrorStats {
+                tool: tool.clone(), cmd: cmd.clone(), calls: t.seen, errors,
+                error_rate_pct: percent(errors, t.seen), exits: move exits,
+            })
+        }
+        if t.calls > 0 {
+            total.by_cmd.push(CmdStats {
+                tool: move tool, cmd: move cmd, calls: t.calls, errors: t.errors,
+                total_us: t.total_us, p50_us: times[i].p50, p95_us: times[i].p95,
+            })
+        }
     }
+    total.by_cmd.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.tool.cmp(b.tool), a.cmd.cmp(b.cmd)]))
+    total.by_error.sort_by(|a, b| first_of([b.errors.cmp(a.errors), a.tool.cmp(b.tool), a.cmd.cmp(b.cmd)]))
+    total.top_failures.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.tool.cmp(b.tool), a.cmd.cmp(b.cmd), a.exit.cmp(b.exit)]))
+    total.by_cmd.truncate(limit(top_n))
+    total.by_error.truncate(limit(top_n))
+    total.top_failures.truncate(limit(top_n))
 }
 
+priv fn attribution_rows(g: Groups, times: Vec<Ranks>, samples: Vec<Sample>, id: |Sample| -> u32,
+    q: StatsQuery) -> Vec<AttributionStats>
+{
+    let blood = Vec.filled<u64>(g.rows.len(), 0)
+    let fallbacks = Vec.filled<u64>(g.rows.len(), 0)
+    let rated = q.tool.is_empty() && !q.errors_only
+    for s in samples {
+        match s.route {
+            .Blood => blood[id(s).to_u64()] += 1,
+            .Fallback => fallbacks[id(s).to_u64()] += 1,
+            .Other | .Retried => {},
+        }
+    }
+    let out = Vec.with_capacity<AttributionStats>(g.rows.len())
+    for i in 0..g.rows.len() {
+        let t = g.rows[i]
+        let shims = blood[i] + fallbacks[i]
+        out.push(AttributionStats {
+            name: name_at(g, i), calls: t.calls, successes: t.calls - t.errors, errors: t.errors,
+            success_rate_pct: percent(t.calls - t.errors, t.calls), error_rate_pct: percent(t.errors, t.calls),
+            total_us: t.total_us, p50_us: times[i].p50, p95_us: times[i].p95,
+            total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens,
+            shim_blood_calls: blood[i], shim_fallbacks: fallbacks[i],
+            shim_hit_rate_pct: if rated && shims > 0 { .Some(percent(blood[i], shims)) } else { .None },
+        })
+    }
+    out.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.name.cmp(b.name)]))
+    out.truncate(limit(q.top_n))
+    move out
+}
+
+priv fn window_of(q: StatsQuery, now_ts: i64) -> Window {
+    let seconds = q.days.saturating_mul(86400)
+    let since = if q.days == 0 || seconds > std.i64.MAX.to_u64() { std.i64.MIN }
+        else { now_ts.saturating_sub(seconds.to_i64()) }
+    Window { since: std.num.max(since, q.since_ts ?? std.i64.MIN), until: q.until_ts ?? now_ts }
+}
+
+/// Reads both generations once and returns the totals and every breakdown.
+pub fn query_stats(path: str, query: StatsQuery, now_ts: i64) -> StatsSummary needs { std.sys.Fs } {
+    if path.is_empty() { return StatsSummary {} }
+    let w = window_of(query, now_ts)
+    let s = Scan {}
+    read_log("$path.1", w, query, mut s)
+    read_log(path, w, query, mut s)
+    let buf = Vec.filled<u64>(s.samples.len(), 0)
+    let total = std.mem.take(mut s.total)
+    let times = rank_groups(s.samples, s.tools.rows, mut buf, |x| x.tool, |x| x.us)
+    let rss = rank_groups(s.samples, s.tools.rows, mut buf, |x| x.tool, |x| x.rss_kb)
+    total.by_tool = tool_rows(s.tools, times, rss, query.top_n)
+    times = rank_groups(s.samples, s.projects.rows, mut buf, |x| x.project, |x| x.us)
+    rss = rank_groups(s.samples, s.projects.rows, mut buf, |x| x.project, |x| x.rss_kb)
+    total.by_project = tool_rows(s.projects, times, rss, query.top_n)
+    times = rank_groups(s.samples, s.cmds.rows, mut buf, |x| x.cmd, |x| x.us)
+    cmd_rows(mut total, s.cmds, times, query.top_n)
+    times = rank_groups(s.samples, s.models.rows, mut buf, |x| x.model, |x| x.us)
+    total.by_model = attribution_rows(s.models, times, s.samples, |x| x.model, query)
+    times = rank_groups(s.samples, s.accounts.rows, mut buf, |x| x.account, |x| x.us)
+    total.by_account = attribution_rows(s.accounts, times, s.samples, |x| x.account, query)
+    move total
+}
+
+/// `query_stats` with the filters of version 0.1.0.
 pub fn load_stats(path: str, days: u64, filter_tool: str, filter_project: str, now_ts: i64) -> StatsSummary
     needs { std.sys.Fs }
 {
-    let total = StatsSummary {}
-    if path.is_empty() { return move total }
-    let seconds = days.saturating_mul(86400)
-    let since = if days == 0 || seconds > std.i64.MAX.to_u64() { std.i64.MIN }
-        else { now_ts.saturating_sub(seconds.to_i64()) }
-    let window = Window { since, until: now_ts, tool: filter_tool.clone(), project: filter_project.clone() }
-    let tools = Groups { index: Map.new() }
-    let projects = Groups { index: Map.new() }
-    read_log("$path.1", window, mut total, mut tools, mut projects)
-    read_log(path, window, mut total, mut tools, mut projects)
-    total.by_tool = summarize(move tools)
-    total.by_project = summarize(move projects)
-    move total
+    query_stats(path, StatsQuery { days, tool: filter_tool.clone(), project: filter_project.clone() }, now_ts)
 }

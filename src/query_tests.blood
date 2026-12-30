@@ -1,0 +1,418 @@
+namespace btelemetry
+
+priv fn event(tool: str, cmd: str, ts: i64) -> TelemetryEvent {
+    TelemetryEvent {
+        ts, tool: tool.clone(), cmd: cmd.clone(), project: "demo", us: 100, rss_kb: 2048,
+        out_bytes: 8, est_tokens: 2, exit: 0,
+    }
+}
+
+priv fn put(mut log: str, e: TelemetryEvent) {
+    log.push(std.json.encode(e))
+    log.push("\n")
+}
+
+test "old and new records share one log" {
+    provide { std.sys.MemFs } {
+        // The first line is verbatim output of version 0.1.0.
+        let log = r#"{"ts":90,"tool":"bgit","cmd":"commit","project":"my-repo","us":4120,"rss_kb":4208,"out_bytes":184,"est_tokens":46,"exit":0}"#
+        log.push("\n")
+        let e = event("bgit", "commit", 95)
+        e.model = "gpt-6.3-astra"
+        e.account = "work"
+        e.provider = "codex"
+        put(mut log, e)
+        std.sys.write_text("log", log)?
+        let s = load_stats("log", 0, "", "", 100)
+        assert s.total_calls == 2 && s.malformed_lines == 0 && s.total_us == 4220
+        assert [m.name.clone() for m in s.by_model] == ["", "gpt-6.3-astra"]
+        assert [a.name.clone() for a in s.by_account] == ["", "work"]
+        let old = std.json.decode<TelemetryEvent>(log.lines()[0])?
+        assert old.model.is_empty() && old.account.is_empty() && old.provider.is_empty()
+        assert std.json.encode(old) == log.lines()[0]
+        assert query_stats("log", StatsQuery { provider: "codex" }, 100).total_calls == 1
+    }
+}
+
+test "attribution labels" {
+    for good in ["gpt-6.3-astra", "claude-opus-5-6", "work", "a", "0", "max_20x", "o3", "gemini-4-neon",
+        "claude-sonnet-4-5-20250929", "abcdefghijklmnopqrstuvwxyz.-_123"] {
+        assert attribution_label(good) == good
+    }
+    for bad in ["", "GPT-6", "a b", " a", "a\n", "a\tb", "me@example.com", "/etc/passwd", "a/b", "a=b", "å", "a\"b", "a\\b", "a:b",
+        "abcdefghijklmnopqrstuvwxyz1234567", "sk-ant-abc", "ghp_abc", "github_pat_x", "xoxb-1-2", "glpat-x", "AKIAIOSFODNN7EXAMPLE",
+        "akiaiosfodnn7example", "d41d8cd98f00b204e9800998ecf8427e", "key-0a1b2c3d4e5f6a7b8c9d"] {
+        assert attribution_label(bad).is_empty()
+    }
+    // The command and tool contract still refuses a dot.
+    assert label("gpt-6.3-astra").is_empty()
+}
+
+test "environment attribution reaches the log and bad values do not cost the event" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            finish(begin("bgit", "log"), 0)
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_MODEL", "gpt-6.3-astra")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_ACCOUNT", "work")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_PROVIDER", "codex")
+            finish_with_bytes(begin("bgit", "log"), 9, 1)
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_MODEL", "a-model-name-that-is-far-longer-than-32-bytes")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_ACCOUNT", "me@example.com")
+            record_call("bgit", "log", 5, 0, 0)
+        }
+        let lines = std.sys.Fs.read_text(path)?.trim().lines()
+        assert lines.len() == 3
+        assert !lines[0].contains("model") && !lines[0].contains("account") && !lines[0].contains("provider")
+        assert lines[1].ends_with(r#","exit":1,"model":"gpt-6.3-astra","account":"work","provider":"codex"}"#)
+        assert lines[2].ends_with(r#","exit":0,"provider":"codex"}"#)
+        assert load_stats(path, 0, "", "", std.i64.MAX).total_calls == 3
+    }
+}
+
+test "every record fits 512 bytes and none is lost" {
+    let long = std.text.join(["x" for _ in 0u64..32], "")
+    let widest = TelemetryEvent {
+        ts: std.i64.MIN, tool: long.clone(), cmd: long.clone(), project: "$long$long", us: std.u64.MAX,
+        rss_kb: std.u64.MAX, out_bytes: std.u64.MAX, est_tokens: std.u64.MAX, exit: 255,
+        model: long.clone(), account: long.clone(), provider: long.clone(),
+    }
+    // Valid labels fit untouched, past the old limit of 256.
+    let line = event_line(widest.clone())
+    assert line.len() > 256 && line.len() <= 512
+    assert line == "${std.json.encode(widest)}\n"
+    assert scan_row(line[0..line.len() - 1])?.provider.len() == 32
+
+    let typical = event("bgit", "merge-base", 1798537000)
+    assert event_line(typical.clone()).len() < 170
+    typical.model = "gpt-6.3-astra"
+    typical.account = "work"
+    typical.provider = "codex"
+    assert event_line(typical).len() < 256
+
+    let huge = std.text.join(["å" for _ in 0u64..300], "")
+    // The project gives way first and keeps the attribution.
+    let e = widest.clone()
+    e.project = huge.clone()
+    let cut = std.json.decode<TelemetryEvent>(event_line(move e))?
+    assert cut.project.len() > 0 && cut.project.len() < 200 && cut.cmd == long && cut.model == long
+    // Then the command, provider, account and model. The tool and numbers always stay.
+    for field in 0u64..4 {
+        let e = widest.clone()
+        match field { 0 => e.cmd = huge.clone(), 1 => e.provider = huge.clone(), 2 => e.account = huge.clone(), _ => e.model = huge.clone() }
+        let line = event_line(move e)
+        assert line.len() <= 512 && line.ends_with("}\n")
+        let kept = std.json.decode<TelemetryEvent>(line)?
+        assert kept.tool == long && kept.us == std.u64.MAX && kept.project.is_empty() && kept.cmd.is_empty()
+        assert (kept.model == long) == (field < 3) && (kept.account == long) == (field < 2)
+    }
+}
+
+test "duration units" {
+    for (text, want) in [("45s", 45i64), ("30m", 1800), ("2h", 7200), ("6h", 21600), ("24h", 86400), ("7d", 604800), ("30d", 2592000), ("1w", 604800), ("007d", 604800)] {
+        assert parse_duration(text)? == want
+    }
+    for bad in ["", "h", "30", "0h", "-2h", "+2h", "2 h", " 2h", "2H", "1.5h", "2h30m", "2y", "99999999999999999999d", "9223372036854775808s"] {
+        assert (try parse_duration(bad)).is_err()
+    }
+}
+
+test "time windows are inclusive and the later start wins" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        for ts in [10i64, 20, 30, 40] { put(mut log, event("bgit", "log", ts)) }
+        std.sys.write_text("log", log)?
+        assert query_stats("log", StatsQuery { since_ts: .Some(20) }, 30).total_calls == 2
+        assert query_stats("log", StatsQuery { since_ts: .Some(20), until_ts: .Some(20) }, 100).total_calls == 1
+        assert query_stats("log", StatsQuery { until_ts: .Some(30) }, 100).total_calls == 3
+        assert query_stats("log", StatsQuery { since_ts: .Some(31), until_ts: .Some(30) }, 100).total_calls == 0
+        assert query_stats("log", StatsQuery { since_ts: .Some(0), days: 1 }, 86430).total_calls == 2
+        assert query_stats("log", StatsQuery { since_ts: .Some(40), days: 1 }, 86400).total_calls == 1
+        let half_hour = 1840 - parse_duration("30m")?
+        assert query_stats("log", StatsQuery { since_ts: .Some(half_hour) }, 1840).total_calls == 1
+        assert query_stats("", StatsQuery {}, 100).total_calls == 0
+    }
+}
+
+test "commands, errors and exit codes" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        for i in 1u64..=20 {
+            let e = event("bgit", "log", 50)
+            e.us = i
+            e.exit = if i <= 3 { 2 } else if i == 4 { 128 } else { 0 }
+            put(mut log, e)
+        }
+        // The same command name in another tool is a separate row.
+        let other = event("bcode", "log", 50)
+        other.exit = 1
+        put(mut log, other)
+        put(mut log, event("bcode", "read", 50))
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 100)
+        assert s.by_cmd.len() == 3
+        let top = s.by_cmd[0]
+        assert top.tool == "bgit" && top.cmd == "log" && top.calls == 20 && top.errors == 4
+        assert top.p50_us == 10 && top.p95_us == 19 && top.total_us == 210
+        assert s.by_cmd[1].tool == "bcode" && s.by_cmd[1].cmd == "log" && s.by_cmd[2].cmd == "read"
+        assert s.by_error.len() == 2
+        let worst = s.by_error[0]
+        assert worst.tool == "bgit" && worst.calls == 20 && worst.errors == 4 && worst.error_rate_pct == 20.0
+        assert [(x.exit, x.calls) for x in worst.exits] == [(2u8, 3u64), (128, 1)]
+        assert s.by_error[1].error_rate_pct == 100.0
+        assert [(f.tool.clone(), f.exit, f.calls) for f in s.top_failures] == [("bgit", 2u8, 3u64), ("bcode", 1, 1), ("bgit", 128, 1)]
+
+        // Only failures count, but the rates still know about the successes.
+        let bad = query_stats("log", StatsQuery { errors_only: true }, 100)
+        assert bad.total_calls == 5 && bad.total_errors == 5 && bad.total_us == 110
+        assert bad.by_cmd.len() == 2 && bad.by_cmd[0].calls == 4 && bad.by_cmd[0].p95_us == 4
+        assert bad.by_error[0].calls == 20 && bad.by_error[0].error_rate_pct == 20.0
+        assert bad.by_model[0].successes == 0 && bad.by_model[0].shim_hit_rate_pct.is_none()
+
+        let one = query_stats("log", StatsQuery { top_n: 1 }, 100)
+        assert one.total_calls == 22 && one.by_cmd.len() == 1 && one.by_error.len() == 1 && one.top_failures.len() == 1
+        assert one.by_tool.len() == 1 && one.by_tool[0].name == "bgit" && one.by_project.len() == 1
+        assert query_stats("log", StatsQuery { top_n: 9 }, 100).by_tool.len() == 2
+    }
+}
+
+test "models and accounts" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        for i in 1u64..=10 {
+            let e = event("bgit", "log", 50)
+            e.us = i * 10
+            e.exit = if i == 1 { 1 } else { 0 }
+            e.model = if i <= 8 { "gpt-6.3-astra" } else { "claude-opus-5-6" }
+            e.account = if i % 2 == 0 { "work" } else { "home" }
+            e.provider = if i <= 8 { "codex" } else { "claude" }
+            put(mut log, e)
+        }
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 100)
+        assert [m.name.clone() for m in s.by_model] == ["gpt-6.3-astra", "claude-opus-5-6"]
+        let m = s.by_model[0]
+        assert m.calls == 8 && m.successes == 7 && m.errors == 1 && m.success_rate_pct == 87.5 && m.error_rate_pct == 12.5
+        assert m.p50_us == 40 && m.p95_us == 80 && m.total_us == 360 && m.total_est_tokens == 16 && m.total_out_bytes == 64
+        assert m.shim_hit_rate_pct == .Some(100.0)
+        // Equal counts sort by name.
+        assert [a.name.clone() for a in s.by_account] == ["home", "work"]
+        let both = query_stats("log", StatsQuery { model: "gpt-6.3-astra", account: "work", provider: "codex", tool: "bgit", project: "demo" }, 100)
+        assert both.total_calls == 4 && both.by_model.len() == 1 && both.by_account.len() == 1
+        assert query_stats("log", StatsQuery { model: "gpt-6.3-astra", provider: "claude" }, 100).total_calls == 0
+        assert query_stats("log", StatsQuery { account: "wor" }, 100).total_calls == 0
+    }
+}
+
+test "shim hit rate counts a retried call once" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        let model = "gpt-6.3-astra"
+        for (tool, cmd, ts, us, exit) in [
+            ("bgit", "status", 50i64, 10u64, 0u8), // answered
+            ("bgit", "status", 60, 10, 2), // retried by the next row
+            ("bshim", "git-fallback:status", 60, 90, 0),
+            ("bshim", "git-fallback:config", 61, 90, 0), // never tried in Blood
+            ("bgit", "log", 62, 10, 0),
+            ("bshim", "git-fallback:status", 99, 90, 0), // no attempt in its time span
+            ("bview", "check", 99, 5, 0), // no shim leads here
+        ] {
+            let e = event(tool, cmd, ts)
+            e.us = us
+            e.exit = exit
+            e.model = model.clone()
+            put(mut log, e)
+        }
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 100)
+        assert s.malformed_lines == 0 && s.by_model.len() == 1
+        let m = s.by_model[0]
+        assert m.calls == 7 && m.shim_blood_calls == 2 && m.shim_fallbacks == 3 && m.shim_hit_rate_pct == .Some(40.0)
+        assert query_stats("log", StatsQuery { tool: "bgit" }, 100).by_model[0].shim_hit_rate_pct.is_none()
+        assert query_stats("log", StatsQuery { tool: "bview" }, 100).by_model[0].shim_blood_calls == 0
+        assert query_stats("log", StatsQuery { tool: "bshim" }, 100).by_cmd[0].cmd == "git-fallback:status"
+        // The colon form belongs to the shims alone.
+        put(mut log, event("bgit", "git-fallback:status", 99))
+        put(mut log, event("bshim", "git-fallback:/private/file", 99))
+        put(mut log, event("bshim", "secret:status", 99))
+        std.sys.write_text("log", log)?
+        assert query_stats("log", StatsQuery {}, 100).malformed_lines == 3
+    }
+}
+
+test "only a rejected attempt counts as retried" {
+    provide { std.sys.MemFs } {
+        for (tool, cmd, exit, out, label, retried) in [
+            ("bgit", "rev-parse", 0u8, 8u64, "git-fallback:branch", true), ("bgit", "rev-parse", 2, 0, "git-fallback:rev-parse", true),
+            ("bgit", "rev-parse", 2, 8, "git-fallback:rev-parse", false), ("bgit", "rev-parse", 128, 0, "git-fallback:rev-parse", false),
+            ("bgit", "add", 3, 0, "git-fallback:add", true), ("bgit", "add", 0, 0, "git-fallback:add", false), ("bgit", "init", 4, 0, "git-fallback:init", true),
+            ("bgit", "diff-stat", 0, 8, "git-fallback:diff", true), ("bgit", "status", 0, 8, "git-fallback:log", false),
+            ("bjq", "query", 5, 0, "jq-fallback:retry", true), ("bjq", "query", 1, 0, "jq-fallback:retry", false),
+            ("btest", "pytest", 78, 0, "pytest-fallback:other", true), ("btest", "pytest", 1, 0, "pytest-fallback:other", false),
+            ("bcode", "search", 0, 8, "rg-fallback:other", true),
+        ] {
+            let attempt = event(tool, cmd, 50)
+            attempt.exit = exit
+            attempt.out_bytes = out
+            let log = ""
+            put(mut log, attempt)
+            put(mut log, event("bshim", label, 50))
+            std.sys.write_text("log", log)?
+            assert query_stats("log", StatsQuery {}, 100).by_model[0].shim_blood_calls == (if retried { 0u64 } else { 1 })
+        }
+        // An attempt must fit in the span of its fallback: time, duration and project.
+        for (ts, us, project, retried) in [(47i64, 9u64, "demo", false), (48, 9, "demo", true), (50, 9, "demo", true), (50, 3000000, "demo", false), (50, 9, "other", false)] {
+            let attempt = event("bgit", "status", ts)
+            attempt.us = us
+            attempt.project = project.clone()
+            let fallback = event("bshim", "git-fallback:status", 50)
+            fallback.us = 1500000
+            let log = ""
+            put(mut log, attempt)
+            put(mut log, fallback)
+            std.sys.write_text("log", log)?
+            assert query_stats("log", StatsQuery {}, 100).by_model[0].shim_blood_calls == (if retried { 0u64 } else { 1 })
+        }
+    }
+}
+
+test "large groups keep exact nearest ranks" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        for i in 0u64..400 {
+            let e = event("bgit", "log", 5)
+            e.us = (i * 7919) % 400 + 1
+            put(mut log, e)
+        }
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 10)
+        assert s.by_cmd[0].p50_us == 200 && s.by_cmd[0].p95_us == 380 && s.by_model[0].p95_us == 380
+    }
+}
+
+test "scratch projects" {
+    for name in ["tmp", "tmp.Ab12", "tmpdir", "bmerge-testcopy-x1", "amem-summary-9"] { assert is_tmp_project(name) }
+    for name in ["", "bmerge", "amem", "my-tmp", "bmerge-testcop", "Tmp"] { assert !is_tmp_project(name) }
+    provide { std.sys.MemFs } {
+        let log = ""
+        for name in ["demo", "tmp.Ab12", "bmerge-testcopy-x1", "amem-summary-9", ""] {
+            let e = event("bgit", "log", 5)
+            e.project = name.clone()
+            put(mut log, e)
+        }
+        std.sys.write_text("log", log)?
+        assert query_stats("log", StatsQuery {}, 10).by_project.len() == 5
+        let s = query_stats("log", StatsQuery { exclude_tmp: true }, 10)
+        assert s.total_calls == 2 && [p.name.clone() for p in s.by_project] == ["demo", ""]
+    }
+}
+
+// The rules of version 0.1.0 on a full decode, without any fast path.
+priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
+    if raw.len() == 0 || raw.len() >= 512 { return .None }
+    let e = std.json.decode<TelemetryEvent>(std.text.from_utf8_slice(raw) ?? return .None) ?? return .None
+    let shim = e.tool == "bshim" && is_fallback(e.cmd)
+    if e.tool.is_empty() || label(e.tool) != e.tool || (label(e.cmd) != e.cmd && !shim) ||
+        e.project.len() > 64 || basename(e.project) != e.project { return .None }
+    e.model = attribution_label(e.model)
+    e.account = attribution_label(e.account)
+    e.provider = attribution_label(e.provider)
+    .Some(move e)
+}
+
+priv fn owned(r: Row) -> TelemetryEvent {
+    TelemetryEvent {
+        ts: r.ts, us: r.us, rss_kb: r.rss_kb, out_bytes: r.out_bytes, est_tokens: r.est_tokens, exit: r.exit,
+        tool: std.text.from_utf8_slice(r.tool) ?? "?", cmd: std.text.from_utf8_slice(r.cmd) ?? "?",
+        project: std.text.from_utf8_slice(r.project) ?? "?", model: std.text.from_utf8_slice(r.model) ?? "?",
+        account: std.text.from_utf8_slice(r.account) ?? "?", provider: std.text.from_utf8_slice(r.provider) ?? "?",
+    }
+}
+
+priv fn fast_row(raw: [u8]) -> Option<TelemetryEvent> {
+    let plain = if has_escape(raw) { unescaped(raw) } else { "" }
+    .Some(owned(scan_row(if plain.is_empty() { raw } else { plain }) ?? return .None))
+}
+
+// The general path alone, which `scan_row` skips for lines in our own layout.
+priv fn general_row(raw: [u8]) -> Option<TelemetryEvent> {
+    let plain = if has_escape(raw) { unescaped(raw) } else { "" }
+    .Some(owned(cursor_row(if plain.is_empty() { raw } else { plain }) ?? return .None))
+}
+
+priv fn shown(e: Option<TelemetryEvent>) -> str {
+    if e is .Some(x) { std.json.encode(x) } else { "refused" }
+}
+
+priv fn same_row(raw: [u8]) -> bool {
+    let want = shown(slow_row(raw))
+    shown(fast_row(raw)) == want && shown(general_row(raw)) == want
+}
+
+test "our own layout takes the one-pass reader" {
+    let e = event("bshim", "git-fallback:status", 1798537000)
+    assert own_row(std.json.encode(e)) is .Some(_)
+    e.provider = "codex"
+    assert own_row(std.json.encode(e)) is .Some(_)
+    e.model = "gpt-6.3-astra"
+    e.account = "work"
+    assert own_row(std.json.encode(e)) is .Some(_)
+}
+
+test "the fast scan accepts exactly what a full decode accepts" {
+    let base = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":4,"exit":0"#
+    assert fast_row("$base}") is .Some(_)
+    for tail in ["}", " } ", "}\r", "} x", "}{}", ",}", "", "]", ",\"exit\":0}", ",\"model\":\"a.b\"}", ",\"model\":\"A\"}", ",\"model\":null}",
+        ",\"model\":5}", ",\"model\":\"a\",\"model\":\"a\"}", ",\"extra\":[1,{\"ts\":9}]}", ",\"extra\":[1,}", ",\"x\":1,\"x\":2}",
+        r#","mod\u0065l":"a"}"#, r#","model":"\u0061"}"#, r#","model":"a\\"}"#, r#","extra":"\n"}"#, r#","account":"w","provider":"p"}"#] {
+        assert same_row("$base$tail")
+    }
+    for (from, to) in [("5", "-5"), ("5", "5.0"), ("5", "5e0"), ("5", "05"), ("5", "\"5\""), ("5", "9223372036854775808"), (":1,", ":-1,"), (":1,", ":18446744073709551616,"),
+        ("exit\":0", "exit\":256"), ("exit\":0", "exit\":255"), ("exit\":0", "exit\":-0"), ("bgit", ""), ("bgit", "Bgit"), ("bgit", r#"b\u0067it"#), ("log", ""), ("log", "--x"),
+        ("demo", ""), ("demo", "."), ("demo", ".."), ("demo", "a/b"), ("demo", "å"), ("demo", "ghp_aaaaaaaaaaaaaaaaaaaa"), ("\"cmd\"", "\"cmx\""), ("{", " { "), (",", " ,\t")] {
+        assert same_row("${base.replace(from, to)}}")
+    }
+}
+
+test "the fast scan matches a full decode on damaged lines" (seed: u64) {
+    let state = seed * 7919 + 1
+    let base = r#"{"ts":17985,"tool":"bshim","cmd":"git-fallback:status","project":"my-repo","us":41,"rss_kb":4208,"out_bytes":0,"est_tokens":0,"exit":10,"model":"gpt-6.3-astra","account":"work","provider":"codex"}"#
+    let kept = 0u64
+    for _ in 0..4000 {
+        let line = std.bytes.of_str(base)
+        for _ in 0u64..=state % 2 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let at = (state >> 33) % line.len()
+            let alphabet: [u8] = "0159aZ\"\\{}[],:. -_e\n\t@/"
+            line[at] = if (state >> 20) % 16 == 0 { (state >> 40).to_u8() } else { alphabet[(state >> 24) % alphabet.len()] }
+        }
+        assert same_row(line)
+        if fast_row(line).is_some() { kept += 1 }
+    }
+    // The damage must leave both outcomes common, or the comparison proves nothing.
+    assert kept > 100 && kept < 3900
+}
+
+test "selection agrees with a full sort" (seed: u64) {
+    let state = seed + 1
+    for n in [1u64, 2, 24, 25, 100, 1000] {
+        for spread in [1u64, 3, 50, std.u64.MAX] {
+            for shape in 0u64..3 {
+                let xs = Vec.with_capacity<u64>(n)
+                for i in 0..n {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                    xs.push(match shape { 0 => (state >> 7) % spread, 1 => i, _ => n - i })
+                }
+                let sorted = xs.clone()
+                sorted.sort()
+                for k in [0u64, (n - 1) / 2, n - 1 - n / 20, n - 1] {
+                    let work = xs.clone()
+                    assert select_nth(mut work, k) == sorted[k]
+                }
+            }
+        }
+    }
+}

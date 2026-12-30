@@ -1,15 +1,22 @@
 # Working on btelemetry
 
 Read the README first. Run `blood guide`, `blood guide std`, `blood guide packages`,
-`blood guide ffi` and `blood guide list` using Blood 0.0.26. Inspect affected
+`blood guide ffi` and `blood guide list` using Blood 0.0.28. Inspect affected
 symbols with `blood show` and check `blood map --hotspots`.
 
 - Keep functions at most 450 lines. Keep host providers in tests. Consumers
   supply their own host, libc and `btelemetry.TelemetrySys`.
 - Keep the package grants at Clock, Env and Fs. Limit C11 to the small
   getrusage adapter. No external dependencies or background workers.
-- Preserve the nine JSON keys, byte limits, opt-outs, link checks, private
-  permissions, one write per record and one backup. Never capture argv.
+- Preserve the nine JSON keys, the three optional attribution keys, byte limits,
+  opt-outs, link checks, private permissions, one write per record and one
+  backup. Never capture argv. Lines from 0.1.0 must stay readable, and a record
+  without attribution must keep the 0.1.0 bytes.
+- `begin` needs only Clock. Read the environment when recording.
+- `own_row` is a fast path. It may refuse a valid line, but must never accept
+  one that `cursor_row` refuses. Keep the comparison with a full decode.
+- `retry_label` mirrors the retry rules of the bloodtools shims. Change both
+  together.
 - Use isolated temporary logs for tests. Update the README and regression
   tests with each behavior or API change. Leave LICENSE intact.
 - Check and lint, run all tests plus the release benchmark, scan with bsynth

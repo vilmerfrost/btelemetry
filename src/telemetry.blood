@@ -16,6 +16,11 @@ pub struct Span {
     pub out_bytes: u64,
 }
 
+// One write of at most this many bytes, LF included. POSIX guarantees 512 for pipes.
+priv const RECORD_CAP: u64 = 512
+
+/// One log line. An empty attribution field leaves no key, so an unattributed
+/// record has the same bytes as in version 0.1.0.
 @derive(std.Json)
 pub struct TelemetryEvent {
     pub ts: i64,
@@ -27,6 +32,19 @@ pub struct TelemetryEvent {
     pub out_bytes: u64,
     pub est_tokens: u64,
     pub exit: u8,
+    @std.Json(omit_empty)
+    pub model: str = "",
+    @std.Json(omit_empty)
+    pub account: str = "",
+    @std.Json(omit_empty)
+    pub provider: str = "",
+}
+
+/// Who ran the call. A missing or refused value is empty.
+pub struct Attribution {
+    pub model: str = "",
+    pub account: str = "",
+    pub provider: str = "",
 }
 
 // Defense in depth for misplaced credentials. Labels must still be constants.
@@ -36,14 +54,67 @@ priv fn sensitive(value: str) -> bool {
         value.contains("xoxb-") || value.contains("AKIA")))
 }
 
-priv fn label(value: str) -> str {
-    if value.is_empty() || value.len() > 32 || sensitive(value) { return "" }
-    for i in 0..value.len() {
-        let c = value.byte(i)
-        if c >= 97 && c <= 122 { continue }
-        if i == 0 || !((c >= 48 && c <= 57) || c == 45 || c == 95) { return "" }
+priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_label(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw.len() > 32 || !is_lower(raw[0]) { return false }
+    for c in raw {
+        if !(is_lower(c) || is_digit(c) || c == '-' || c == '_') { return false }
     }
-    value.clone()
+    raw.len() < 20 || !sensitive(std.text.from_utf8_slice(raw) ?? "@")
+}
+
+priv fn label(value: str) -> str {
+    if is_label(value) { value.clone() } else { "" }
+}
+
+// Lowercase forms of the usual token prefixes. A value may hold no uppercase letter.
+priv const TOKEN_PREFIXES: [str; 14] = ["sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "github_pat_", "glpat-", "xox", "akia", "npm_"]
+
+// A long unbroken mix of letters and digits is a key or a hash, never a model name.
+priv fn has_token_run(raw: [u8]) -> bool {
+    let run = 0u64
+    let digits = 0u64
+    for c in raw {
+        if !is_lower(c) && !is_digit(c) {
+            run = 0
+            digits = 0
+            continue
+        }
+        run += 1
+        if is_digit(c) { digits += 1 }
+        if run >= 20 && digits > 0 && digits < run { return true }
+    }
+    false
+}
+
+priv fn is_attribution(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw.len() > 32 { return false }
+    for c in raw {
+        if !(is_lower(c) || is_digit(c) || c == '.' || c == '-' || c == '_') { return false }
+    }
+    for prefix in TOKEN_PREFIXES {
+        if raw.len() >= prefix.len() && std.bytes.eq(raw[0..prefix.len()], prefix) { return false }
+    }
+    !has_token_run(raw)
+}
+
+/// Keeps a value of 1 to 32 bytes from `[a-z0-9._-]` and returns "" for anything
+/// else. It never repairs a value: a changed secret is still a secret.
+pub fn attribution_label(value: str) -> str {
+    if is_attribution(value) { value.clone() } else { "" }
+}
+
+/// Reads `BLOODTOOLS_TELEMETRY_MODEL`, `_ACCOUNT` and `_PROVIDER`. The recording
+/// functions call this. Use it for an event that a program writes itself.
+pub fn env_attribution() -> Attribution needs { std.sys.Env } {
+    Attribution {
+        model: attribution_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_MODEL") ?? ""),
+        account: attribution_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_ACCOUNT") ?? ""),
+        provider: attribution_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_PROVIDER") ?? ""),
+    }
 }
 
 pub fn begin(tool: str, cmd: str) -> Span needs { std.sys.Clock } {
@@ -132,28 +203,38 @@ pub fn record_call(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8)
     let cwd = current_dir()
     if cwd.is_empty() { return }
     let project = if cwd == (std.sys.Env.var("HOME") ?? "") { "" } else { project_at(cwd) }
-    let event = TelemetryEvent {
+    let who = env_attribution()
+    let line = event_line(TelemetryEvent {
         ts: std.sys.Clock.wall().ns / 1000000000, tool: move name, cmd: label(cmd),
         project: move project, us, rss_kb: peak_rss_kb(), out_bytes,
         est_tokens: out_bytes / 4 + if out_bytes % 4 == 0 { 0u64 } else { 1u64 },
-        exit: exit_code,
-    }
+        exit: exit_code, model: who.model.clone(), account: who.account.clone(), provider: who.provider.clone(),
+    })
+    try { append_line(path, line)? }
+    catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }
+}
+
+// Encodes one line that fits the cap. Valid labels always fit, even with every number
+// at its maximum. If a later field breaks that, shorten the project first and then drop
+// the least useful label. The numbers and the tool always stay, so no event gets lost.
+priv fn event_line(move event: TelemetryEvent) -> str {
     let line = std.json.encode(event)
-    // Keep every numeric field intact even for synthetic u64 maxima.
-    if line.len() > 254 {
-        let keep = event.project.len().saturating_sub(line.len() - 254)
-        event.project = event.project[0..keep].clone()
-        line = std.json.encode(event)
-        if line.len() > 254 {
-            event.cmd = ""
-            line = std.json.encode(event)
+    for step in 0u64..5 {
+        if line.len() < RECORD_CAP { break }
+        match step {
+            0 => {
+                let keep = event.project.len().saturating_sub(line.len() + 1 - RECORD_CAP)
+                event.project = event.project[0..event.project.floor_char_boundary(keep)].clone()
+            },
+            1 => event.cmd = "",
+            2 => event.provider = "",
+            3 => event.account = "",
+            _ => event.model = "",
         }
+        line = std.json.encode(event)
     }
     line.push("\n")
-    if line.len() < 256 {
-        try { append_line(path, line)? }
-        catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }
-    }
+    move line
 }
 
 // getcwd already returns a physical absolute path. Avoid resolving each parent again.

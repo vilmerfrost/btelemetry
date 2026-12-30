@@ -1,0 +1,172 @@
+namespace btelemetry
+
+// One validated log line. The labels borrow the line, so a skipped row costs no allocation.
+priv struct Row {
+    ts: i64, us: u64, rss_kb: u64, out_bytes: u64, est_tokens: u64, exit: u8,
+    tool: [u8], cmd: [u8], project: [u8], model: [u8], account: [u8], provider: [u8],
+}
+
+priv const FALLBACK: str = "-fallback"
+
+// `git-fallback` or `git-fallback:status`, which the bloodtools shims write as `bshim`.
+priv fn is_fallback(cmd: [u8]) -> bool {
+    let colon = std.bytes.find_byte(cmd, 0, cmd.len(), ':')
+    let base = cmd[0..colon]
+    if base.len() <= FALLBACK.len() || !is_label(base) { return false }
+    std.bytes.eq(base[base.len() - FALLBACK.len()..], FALLBACK) && (colon == cmd.len() || is_label(cmd[colon + 1..]))
+}
+
+priv fn is_project(raw: [u8]) -> bool {
+    if raw.len() > 64 || std.bytes.eq(raw, ".") || std.bytes.eq(raw, "..") { return false }
+    for c in raw {
+        if !(is_lower(c) || is_digit(c) || (c >= 'A' && c <= 'Z') || c == '-' || c == '.' || c == '_') { return false }
+    }
+    raw.len() < 20 || !sensitive(std.text.from_utf8_slice(raw) ?? "@")
+}
+
+// The writer never escapes a label. Resolve a foreign line once, then scan it as usual.
+priv fn unescaped(raw: [u8]) -> str {
+    if raw.len() >= RECORD_CAP { return "" }
+    let text = std.text.from_utf8_slice(raw) ?? return ""
+    std.json.encode(std.json.decode<TelemetryEvent>(text) ?? return "")
+}
+
+priv fn has_escape(raw: [u8]) -> bool {
+    std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len()
+}
+
+// The string value that ends at `end`, as a slice of the line and not of the cursor.
+priv fn text_of(raw: [u8], value: std.json.Cursor, end: u64) -> [u8] from { raw } fails { std.json.Bad } {
+    let len = value.as_str_raw()?.len()
+    raw[end - 1 - len..end - 1]
+}
+
+@inline
+priv fn skip_text(raw: [u8], mut at: u64, text: str) -> bool {
+    if raw.len() - at < text.len() || !std.bytes.eq(raw[at..at + text.len()], text) { return false }
+    at += text.len()
+    true
+}
+
+// Up to 18 digits without a leading zero, which cannot overflow an i64.
+@inline @overflow(wrap)
+priv fn skip_number(raw: [u8], mut at: u64, mut value: u64) -> bool {
+    let digits = raw[at..std.num.min(at + 19, raw.len())]
+    let n = 0u64
+    let len = 0u64
+    for c in digits {
+        let d = c - '0'
+        if d > 9 { break }
+        n = n * 10 + d.to_u64()
+        len += 1
+    }
+    value = n
+    at += len
+    len > 0 && len < 19 && (len == 1 || digits[0] != '0')
+}
+
+@inline
+priv fn quoted(raw: [u8], mut at: u64) -> [u8] from { raw } {
+    let from = at
+    at = std.bytes.find_byte(raw, from, raw.len(), '"')
+    raw[from..at]
+}
+
+// Reads the exact layout of our own writer in one pass, several times faster than the
+// cursor. It may refuse a valid line, which then takes the cursor. It never accepts a
+// line that the cursor refuses.
+priv fn own_row(raw: [u8]) -> Option<Row> from { raw } {
+    let at = 0u64
+    let ts = 0u64
+    let us = 0u64
+    let rss_kb = 0u64
+    let out_bytes = 0u64
+    let est_tokens = 0u64
+    let exit = 0u64
+    if !skip_text(raw, mut at, "{\"ts\":") || !skip_number(raw, mut at, mut ts) || !skip_text(raw, mut at, ",\"tool\":\"") { return .None }
+    let tool = quoted(raw, mut at)
+    if !skip_text(raw, mut at, "\",\"cmd\":\"") { return .None }
+    let cmd = quoted(raw, mut at)
+    if !skip_text(raw, mut at, "\",\"project\":\"") { return .None }
+    let project = quoted(raw, mut at)
+    if !skip_text(raw, mut at, "\",\"us\":") || !skip_number(raw, mut at, mut us) ||
+        !skip_text(raw, mut at, ",\"rss_kb\":") || !skip_number(raw, mut at, mut rss_kb) ||
+        !skip_text(raw, mut at, ",\"out_bytes\":") || !skip_number(raw, mut at, mut out_bytes) ||
+        !skip_text(raw, mut at, ",\"est_tokens\":") || !skip_number(raw, mut at, mut est_tokens) ||
+        !skip_text(raw, mut at, ",\"exit\":") || !skip_number(raw, mut at, mut exit) || exit > 255 { return .None }
+    let model = raw[0..0]
+    let account = raw[0..0]
+    let provider = raw[0..0]
+    if skip_text(raw, mut at, ",\"model\":\"") {
+        model = quoted(raw, mut at)
+        if !is_attribution(model) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    if skip_text(raw, mut at, ",\"account\":\"") {
+        account = quoted(raw, mut at)
+        if !is_attribution(account) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    if skip_text(raw, mut at, ",\"provider\":\"") {
+        provider = quoted(raw, mut at)
+        if !is_attribution(provider) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    if at + 1 != raw.len() || raw[at] != '}' || !is_named(tool, cmd, project) { return .None }
+    .Some(Row {
+        ts: ts.to_i64(), us, rss_kb, out_bytes, est_tokens, exit: exit.to_u8(),
+        tool, cmd, project, model, account, provider,
+    })
+}
+
+priv fn is_named(tool: [u8], cmd: [u8], project: [u8]) -> bool {
+    is_label(tool) && is_project(project) &&
+        (cmd.len() == 0 || is_label(cmd) || (std.bytes.eq(tool, "bshim") && is_fallback(cmd)))
+}
+
+priv fn scan_row(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malformed } {
+    if raw.len() == 0 || raw.len() >= RECORD_CAP { fail std.Malformed { at: 0 } }
+    if own_row(raw) is .Some(row) { return row }
+    cursor_row(raw)?
+}
+
+// Accepts exactly the lines that `std.json.decode<TelemetryEvent>` and the label rules
+// accept. It reads the whole line, so the malformed count covers skipped rows too.
+priv fn cursor_row(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malformed } {
+    let none = raw[0..0]
+    let row = Row {
+        ts: 0, us: 0, rss_kb: 0, out_bytes: 0, est_tokens: 0, exit: 0,
+        tool: none, cmd: none, project: none, model: none, account: none, provider: none,
+    }
+    let seen = 0u32
+    let c = std.json.Cursor.new(raw)
+    while c.next_field()? is .Some(f) {
+        // The cursor now stands right after this value.
+        let end = c.offset()
+        let bit = match f.key_raw.len() {
+            2 if f.key_eq("ts") => { row.ts = f.value.as_i64()?; 1u32 },
+            2 if f.key_eq("us") => { row.us = f.value.as_u64()?; 2 },
+            4 if f.key_eq("tool") => { row.tool = text_of(raw, f.value, end)?; 4 },
+            3 if f.key_eq("cmd") => { row.cmd = text_of(raw, f.value, end)?; 8 },
+            7 if f.key_eq("project") => { row.project = text_of(raw, f.value, end)?; 16 },
+            6 if f.key_eq("rss_kb") => { row.rss_kb = f.value.as_u64()?; 32 },
+            9 if f.key_eq("out_bytes") => { row.out_bytes = f.value.as_u64()?; 64 },
+            10 if f.key_eq("est_tokens") => { row.est_tokens = f.value.as_u64()?; 128 },
+            4 if f.key_eq("exit") => {
+                let code = f.value.as_u64()?
+                if code > 255 { fail std.Malformed { at: 0 } }
+                row.exit = code.to_u8()
+                256
+            },
+            5 if f.key_eq("model") => { row.model = text_of(raw, f.value, end)?; 512 },
+            7 if f.key_eq("account") => { row.account = text_of(raw, f.value, end)?; 1024 },
+            8 if f.key_eq("provider") => { row.provider = text_of(raw, f.value, end)?; 2048 },
+            _ => 0,
+        }
+        if seen & bit != 0 { fail std.Malformed { at: 0 } }
+        seen = seen | bit
+    }
+    if !c.at_end() || seen & 511 != 511 || !is_named(row.tool, row.cmd, row.project) { fail std.Malformed { at: 0 } }
+    // Attribution is optional. Forget a bad value and keep the event.
+    if !is_attribution(row.model) { row.model = none }
+    if !is_attribution(row.account) { row.account = none }
+    if !is_attribution(row.provider) { row.provider = none }
+    row
+}
