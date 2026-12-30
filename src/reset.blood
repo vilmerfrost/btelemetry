@@ -3,8 +3,8 @@ namespace btelemetry
 priv enum Drop { Tool { name: str }, Before { cutoff: i64 } }
 
 priv fn drops(raw: [u8], what: Drop) -> bool {
-    let plain = if has_escape(raw) { unescaped(raw) } else { "" }
-    let row = scan_row(if plain.is_empty() { raw } else { plain }) ?? return false
+    let plain = ""
+    let row = read_row(raw, mut plain) ?? return false
     match what {
         .Tool { name } => std.bytes.eq(row.tool, name),
         .Before { cutoff } => row.ts < cutoff,

@@ -112,7 +112,9 @@ let s = btelemetry.query_stats(btelemetry.default_log_path(), btelemetry.StatsQu
 ```
 
 `query_stats(path, query, now_ts)` reads both generations. Every `StatsQuery`
-field is optional and filters intersect.
+field is optional and filters intersect. Readers decode escaped JSON keys before
+checking for duplicate fields and wrong value types. A failed decode counts as
+one malformed line, even when a filter would exclude the record.
 
 | Field | Selects |
 |---|---|
@@ -139,7 +141,10 @@ and these breakdowns:
 The shim hit rate is the share of calls that Blood answered: calls to `bgit`,
 `bcode`, `btest` and `bjq`, direct ones included, against the `bshim` rows that
 the bloodtools shims log. A Blood attempt that a shim then retried counts only
-as a fallback. `tool` and `errors_only` hide one side, so they give `.None`.
+as a fallback. The retry must match the attempt's fallback label, project,
+model, account and provider within the fallback's time span. For `bgit init`,
+only exit 2 or 4 with empty stdout qualifies. Exit 3 qualifies for `bgit add` only.
+`tool` and `errors_only` hide one side, so they give `.None`.
 Fallback rows without a reason come from old shims and never match an attempt.
 
 Latency uses monotonic microseconds. Peak RSS uses KiB. Percentiles use the

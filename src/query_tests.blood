@@ -243,12 +243,49 @@ test "shim hit rate counts a retried call once" {
     }
 }
 
+test "a concurrent fallback must match the attempt's attribution" {
+    provide { std.sys.MemFs } {
+        let attempt = event("bgit", "status", 50)
+        attempt.model = "model-a"
+        attempt.account = "acct-a"
+        attempt.provider = "provider-a"
+        for (model, account, provider) in [
+            ("model-b", "acct-b", "provider-a"),
+            ("model-b", "acct-a", "provider-a"),
+            ("model-a", "acct-b", "provider-a"),
+            ("model-a", "acct-a", "provider-b"),
+        ] {
+            let fallback = event("bshim", "git-fallback:status", 50)
+            fallback.model = model.clone()
+            fallback.account = account.clone()
+            fallback.provider = provider.clone()
+            let log = ""
+            put(mut log, attempt)
+            put(mut log, fallback)
+            std.sys.write_text("log", log)?
+            let s = query_stats("log", StatsQuery {}, 100)
+            assert s.total_calls == 2 && s.by_model[0].shim_blood_calls == 1
+            assert s.by_account[0].shim_blood_calls == 1
+            if model != attempt.model {
+                assert s.by_model[0].shim_hit_rate_pct == .Some(100.0)
+                assert s.by_model[1].shim_hit_rate_pct == .Some(0.0)
+            }
+            if account != attempt.account {
+                assert s.by_account[0].shim_hit_rate_pct == .Some(100.0)
+                assert s.by_account[1].shim_hit_rate_pct == .Some(0.0)
+            }
+        }
+    }
+}
+
 test "only a rejected attempt counts as retried" {
     provide { std.sys.MemFs } {
         for (tool, cmd, exit, out, label, retried) in [
             ("bgit", "rev-parse", 0u8, 8u64, "git-fallback:branch", true), ("bgit", "rev-parse", 2, 0, "git-fallback:rev-parse", true),
             ("bgit", "rev-parse", 2, 8, "git-fallback:rev-parse", false), ("bgit", "rev-parse", 128, 0, "git-fallback:rev-parse", false),
-            ("bgit", "add", 3, 0, "git-fallback:add", true), ("bgit", "add", 0, 0, "git-fallback:add", false), ("bgit", "init", 4, 0, "git-fallback:init", true),
+            ("bgit", "add", 3, 0, "git-fallback:add", true), ("bgit", "add", 0, 0, "git-fallback:add", false),
+            ("bgit", "init", 4, 0, "git-fallback:init", true), ("bgit", "init", 3, 0, "git-fallback:init", false),
+            ("bgit", "init", 2, 0, "git-fallback:init", true), ("bgit", "init", 2, 8, "git-fallback:init", false),
             ("bgit", "diff-stat", 0, 8, "git-fallback:diff", true), ("bgit", "status", 0, 8, "git-fallback:log", false),
             ("bjq", "query", 5, 0, "jq-fallback:retry", true), ("bjq", "query", 1, 0, "jq-fallback:retry", false),
             ("btest", "pytest", 78, 0, "pytest-fallback:other", true), ("btest", "pytest", 1, 0, "pytest-fallback:other", false),
@@ -333,14 +370,15 @@ priv fn owned(r: Row) -> TelemetryEvent {
 }
 
 priv fn fast_row(raw: [u8]) -> Option<TelemetryEvent> {
-    let plain = if has_escape(raw) { unescaped(raw) } else { "" }
-    .Some(owned(scan_row(if plain.is_empty() { raw } else { plain }) ?? return .None))
+    let plain = ""
+    .Some(owned(read_row(raw, mut plain) ?? return .None))
 }
 
 // The general path alone, which `scan_row` skips for lines in our own layout.
 priv fn general_row(raw: [u8]) -> Option<TelemetryEvent> {
-    let plain = if has_escape(raw) { unescaped(raw) } else { "" }
-    .Some(owned(cursor_row(if plain.is_empty() { raw } else { plain }) ?? return .None))
+    let plain = ""
+    let line = line_bytes(raw, mut plain) ?? return .None
+    .Some(owned(cursor_row(line) ?? return .None))
 }
 
 priv fn shown(e: Option<TelemetryEvent>) -> str {
@@ -360,6 +398,25 @@ test "our own layout takes the one-pass reader" {
     e.model = "gpt-6.3-astra"
     e.account = "work"
     assert own_row(std.json.encode(e)) is .Some(_)
+}
+
+priv fn malformed_escaped_lines() -> str {
+    let base = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":4,"exit":0"#
+    let log = ""
+    for tail in [r#","ex\u0069t":999}"#, r#","mod\u0065l":123}"#, r#","mod\u0065l":null}"#, r#","t\u006fol":"bcode"}"#] {
+        log.push("$base$tail\n")
+    }
+    log
+}
+
+test "escaped duplicate keys and wrong types count as malformed" {
+    provide { std.sys.MemFs } {
+        let bad = malformed_escaped_lines()
+        std.sys.write_text("log", bad)?
+        let s = query_stats("log", StatsQuery {}, 10)
+        assert s.total_calls == 0 && s.malformed_lines == 4
+        for line in bad.lines() { assert slow_row(line).is_none() && same_row(line) }
+    }
 }
 
 test "the fast scan accepts exactly what a full decode accepts" {

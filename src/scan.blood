@@ -24,15 +24,18 @@ priv fn is_project(raw: [u8]) -> bool {
     raw.len() < 20 || !sensitive(std.text.from_utf8_slice(raw) ?? "@")
 }
 
-// The writer never escapes a label. Resolve a foreign line once, then scan it as usual.
-priv fn unescaped(raw: [u8]) -> str {
-    if raw.len() >= RECORD_CAP { return "" }
-    let text = std.text.from_utf8_slice(raw) ?? return ""
-    std.json.encode(std.json.decode<TelemetryEvent>(text) ?? return "")
+// Borrow ordinary lines directly. Escaped keys must pass a full decode before
+// the cursor can dispatch on key length. Never retry a failed decode as raw text.
+priv fn line_bytes(raw: [u8], mut plain: str) -> [u8] from { raw, plain } fails { std.Malformed, std.json.Bad } {
+    if raw.len() >= RECORD_CAP { fail std.Malformed { at: 0 } }
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() { return raw }
+    let text = std.text.from_utf8_slice(raw)?
+    plain = std.json.encode(std.json.decode<TelemetryEvent>(text)?)
+    plain
 }
 
-priv fn has_escape(raw: [u8]) -> bool {
-    std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len()
+priv fn read_row(raw: [u8], mut plain: str) -> Row from { raw, plain } fails { std.Malformed, std.json.Bad } {
+    scan_row(line_bytes(raw, mut plain)?)?
 }
 
 // The string value that ends at `end`, as a slice of the line and not of the cursor.

@@ -174,7 +174,7 @@ priv struct Scan {
     accounts: Groups = Groups {},
     key: std.bytes.Bytes = std.bytes.Bytes.new(),
     probes: Vec<Probe> = [],
-    // `latest` holds the one-based last open probe for each fallback label and project.
+    // One-based index of the last open probe for each label, project and attribution.
     heads: Map<Vec<u8>, ()> = Map.new(),
     latest: Vec<u64> = [],
 }
@@ -190,7 +190,7 @@ priv fn retry_label(row: Row) -> str {
         if std.bytes.eq(row.cmd, "rev-parse") && row.exit == 0 { return "git-fallback:branch" }
         if std.bytes.eq(row.cmd, "rev-parse") && unanswered { return "git-fallback:rev-parse" }
         if std.bytes.eq(row.cmd, "add") && (unanswered || row.exit == 3) { return "git-fallback:add" }
-        if std.bytes.eq(row.cmd, "init") && (unanswered || row.exit == 3) { return "git-fallback:init" }
+        if std.bytes.eq(row.cmd, "init") && unanswered { return "git-fallback:init" }
     } else if std.bytes.eq(row.tool, "bjq") {
         if std.bytes.eq(row.cmd, "query") && row.exit != 0 && row.exit != 1 && row.exit != 4 { return "jq-fallback:retry" }
     } else if std.bytes.eq(row.tool, "btest") {
@@ -199,19 +199,25 @@ priv fn retry_label(row: Row) -> str {
     ""
 }
 
-priv fn probe_key(mut key: std.bytes.Bytes, name: [u8], project: [u8]) {
+priv fn probe_key(mut key: std.bytes.Bytes, name: [u8], row: Row) {
     key.clear()
     key.push_bytes(name)
     key.push_byte(' ')
-    key.push_bytes(project)
+    key.push_bytes(row.project)
+    key.push_byte(' ')
+    key.push_bytes(row.model)
+    key.push_byte(' ')
+    key.push_bytes(row.account)
+    key.push_byte(' ')
+    key.push_bytes(row.provider)
 }
 
 // Classifies a call. A fallback also reclassifies the latest Blood attempt with the same
-// label and project that ran within its own time span.
+// label, project and attribution that ran within its own time span.
 priv fn route_of(mut s: Scan, row: Row) -> Route {
     if std.bytes.eq(row.tool, "bshim") {
         if !is_fallback(row.cmd) { return .Other }
-        probe_key(mut s.key, row.cmd, row.project)
+        probe_key(mut s.key, row.cmd, row)
         let since = row.ts.saturating_sub((row.us / 1000000).to_i64()).saturating_sub(1)
         let head = std.Map.index_of_slice<u8, ()>(s.heads, s.key) ?? return .Fallback
         let first = s.latest[head]
@@ -233,7 +239,7 @@ priv fn route_of(mut s: Scan, row: Row) -> Route {
     if !blood { return .Other }
     let retry = retry_label(row)
     if !retry.is_empty() {
-        probe_key(mut s.key, retry, row.project)
+        probe_key(mut s.key, retry, row)
         s.probes.push(Probe { sample: s.samples.len(), ts: row.ts, us: row.us, previous: 0 })
         let newest = s.probes.len()
         if (try std.Map.index_of_slice<u8, ()>(s.heads, s.key)) is .Ok(head) {
@@ -295,8 +301,8 @@ priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.s
         let end = std.bytes.find_byte(data, pos, data.len(), 10)
         let raw = data.view_range(pos, end)
         pos = end + 1
-        let plain = if has_escape(raw) { unescaped(raw) } else { "" }
-        let row = scan_row(if plain.is_empty() { raw } else { plain }) ?? {
+        let plain = ""
+        let row = read_row(raw, mut plain) ?? {
             s.total.malformed_lines += 1
             continue
         }
