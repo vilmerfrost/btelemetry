@@ -27,6 +27,10 @@ pub fn parse_kind(value: str) -> Option<EventKind> {
 
 pub struct ToolStats {
     pub name: str,
+    pub cold_under: u64 = 0,
+    pub cold_over: u64 = 0,
+    pub cold_under_pct: f64 = 0.0,
+    pub cold_over_pct: f64 = 0.0,
     pub calls: u64 = 0,
     pub errors: u64 = 0,
     pub total_us: u64 = 0,
@@ -79,8 +83,8 @@ pub struct AttributionStats {
     pub total_est_tokens: u64,
     pub shim_blood_calls: u64,
     pub shim_fallbacks: u64,
-    /// `.None` without shim traffic, and under a `tool`, `kind`, `outcome`, or
-    /// `errors_only` filter, which would hide one side of the ratio.
+    /// `.None` without shim traffic or when filtering on tool, kind, outcome,
+    /// cache state or errors, which can hide one side of the ratio.
     pub shim_hit_rate_pct: Option<f64>,
 }
 
@@ -112,6 +116,17 @@ pub struct OutcomeStats {
     pub p95_us: u64,
 }
 
+/// One identified chain. Durations sum the calls, including any overlapping time.
+pub struct TraceStats {
+    pub trace_id: str,
+    pub tools: Vec<str> = [],
+    pub calls: u64 = 0,
+    pub total_us: u64 = 0,
+    pub total_ms: f64 = 0.0,
+    pub errors: u64 = 0,
+    pub expected_miss: u64 = 0,
+}
+
 @derive(std.Default)
 pub struct StatsSummary {
     pub total_calls: u64 = 0,
@@ -132,6 +147,8 @@ pub struct StatsSummary {
     pub by_session: Vec<AttributionStats> = [],
     pub by_day: Vec<DayStats> = [],
     pub by_outcome: Vec<OutcomeStats> = [],
+    pub by_trace: Vec<TraceStats> = [],
+    pub sla_threshold_ms: u64 = 1000,
     pub window_since_ts: Option<i64> = .None,
     pub window_until_ts: i64 = 0,
 }
@@ -154,6 +171,11 @@ pub struct StatsQuery {
     pub kind: str = "",
     /// Exact label from `outcome_name`, such as `"expected_miss"`. Empty selects all.
     pub outcome: str = "",
+    pub trace_id: str = "",
+    pub cold_only: bool = false,
+    pub warm_only: bool = false,
+    /// Only explicitly cold calls enter the SLA. Equality misses the target.
+    pub sla_threshold_ms: u64 = 1000,
     pub errors_only: bool = false,
     /// Skips the projects that `is_tmp_project` names.
     pub exclude_tmp: bool = false,
@@ -186,6 +208,8 @@ priv struct Sample {
 }
 
 priv struct Tally {
+    cold_under: u64 = 0,
+    cold_over: u64 = 0,
     seen: u64 = 0,
     calls: u64 = 0,
     errors: u64 = 0,
@@ -211,9 +235,13 @@ priv fn row_of(mut g: Groups, key: [u8]) -> u32 {
     i.to_u32()
 }
 
-priv fn add_call(mut t: Tally, row: Row) {
+priv fn add_cold(mut t: Tally, under: bool) {
+    if under { t.cold_under += 1 } else { t.cold_over += 1 }
+}
+
+priv fn add_call(mut t: Tally, row: Row, failed: bool) {
     t.calls += 1
-    if row.exit != 0 { t.errors += 1 }
+    if failed { t.errors += 1 }
     t.total_us = t.total_us.saturating_add(row.us)
     t.out_bytes = t.out_bytes.saturating_add(row.out_bytes)
     t.est_tokens = t.est_tokens.saturating_add(row.est_tokens)
@@ -242,6 +270,8 @@ priv struct Scan {
     providers: Groups = Groups {},
     sessions: Groups = Groups {},
     outcomes: Groups = Groups {},
+    traces: Map<Vec<u8>, ()> = Map.new(),
+    trace_tools: Set<(u64, u32)> = Set.new(),
     day_index: Map<i64, u32> = Map.new(),
     day_keys: Vec<i64> = [],
     day_rows: Vec<Tally> = [],
@@ -300,6 +330,8 @@ priv fn probe_key(mut key: std.bytes.Bytes, name: [u8], row: Row) {
     key.push_bytes(row.provider)
     key.push_byte(' ')
     key.push_bytes(row.session)
+    key.push_byte(' ')
+    key.push_bytes(row.trace_id)
 }
 
 // Classifies a call. A fallback also reclassifies the latest Blood attempt with the same
@@ -373,20 +405,42 @@ priv fn selected(row: Row, w: Window, q: StatsQuery) -> bool {
         (q.provider.is_empty() || std.bytes.eq(row.provider, q.provider)) &&
         (q.session.is_empty() || std.bytes.eq(row.session, q.session)) &&
         (q.worktree.is_empty() || std.bytes.eq(row.worktree, q.worktree)) &&
+        (q.trace_id.is_empty() || std.bytes.eq(row.trace_id, q.trace_id)) &&
+        (!q.cold_only || std.bytes.eq(row.cache_state, "cold")) &&
+        (!q.warm_only || std.bytes.eq(row.cache_state, "warm")) &&
         !(q.exclude_tmp && is_tmp(row.project)) &&
         matches_kind(row, q.kind) &&
         (q.outcome.is_empty() || std.bytes.eq(effective_outcome(row), q.outcome))
 }
 
-priv fn add_row(mut s: Scan, row: Row, errors_only: bool) {
+priv fn add_trace(mut s: Scan, row: Row, tool: u32, failed: bool, miss: bool) {
+    if row.trace_id.len() == 0 { return }
+    let id = std.Map.index_of_slice<u8, ()>(s.traces, row.trace_id) ?? {
+        let next = s.traces.len()
+        s.traces.insert(row.trace_id.to_vec(), ())
+        s.total.by_trace.push(TraceStats { trace_id: std.text.from_utf8_slice(row.trace_id) ?? "" })
+        next
+    }
+    if s.trace_tools.insert((id, tool)) {
+        s.total.by_trace[id].tools.push(name_at(s.tools, tool.to_u64()))
+    }
+    s.total.by_trace[id].calls += 1
+    s.total.by_trace[id].total_us = s.total.by_trace[id].total_us.saturating_add(row.us)
+    if failed { s.total.by_trace[id].errors += 1 }
+    if miss { s.total.by_trace[id].expected_miss += 1 }
+}
+
+priv fn add_row(mut s: Scan, row: Row, q: StatsQuery) {
     s.key.clear()
     s.key.push_bytes(row.tool)
     s.key.push_byte(' ')
     s.key.push_bytes(row.cmd)
     let cmd = row_of(mut s.cmds, s.key)
     s.cmds.rows[cmd.to_u64()].seen += 1
-    if row.exit != 0 { add_exit(mut s.cmds.rows[cmd.to_u64()].exits, row.exit) }
-    if errors_only && row.exit == 0 { return }
+    let miss = std.bytes.eq(row.outcome, "expected_miss")
+    let failed = row.exit != 0 && !miss
+    if failed { add_exit(mut s.cmds.rows[cmd.to_u64()].exits, row.exit) }
+    if q.errors_only && !failed { return }
     let route = route_of(mut s, row)
     let tool = row_of(mut s.tools, row.tool)
     let project = row_of(mut s.projects, row.project)
@@ -396,21 +450,28 @@ priv fn add_row(mut s: Scan, row: Row, errors_only: bool) {
     let session = row_of(mut s.sessions, row.session)
     let day = day_row_of(mut s, row.ts)
     let outcome = row_of(mut s.outcomes, effective_outcome(row))
-    add_call(mut s.cmds.rows[cmd.to_u64()], row)
-    add_call(mut s.tools.rows[tool.to_u64()], row)
-    add_call(mut s.projects.rows[project.to_u64()], row)
-    add_call(mut s.models.rows[model.to_u64()], row)
-    add_call(mut s.accounts.rows[account.to_u64()], row)
-    add_call(mut s.providers.rows[provider.to_u64()], row)
-    add_call(mut s.sessions.rows[session.to_u64()], row)
-    add_call(mut s.day_rows[day.to_u64()], row)
-    add_call(mut s.outcomes.rows[outcome.to_u64()], row)
+    add_trace(mut s, row, tool, failed, miss)
+    if std.bytes.eq(row.cache_state, "cold") {
+        // Integer division preserves the strict boundary without overflowing a large threshold.
+        let under = row.us / 1000 < q.sla_threshold_ms
+        add_cold(mut s.tools.rows[tool.to_u64()], under)
+        add_cold(mut s.projects.rows[project.to_u64()], under)
+    }
+    add_call(mut s.cmds.rows[cmd.to_u64()], row, failed)
+    add_call(mut s.tools.rows[tool.to_u64()], row, failed)
+    add_call(mut s.projects.rows[project.to_u64()], row, failed)
+    add_call(mut s.models.rows[model.to_u64()], row, failed)
+    add_call(mut s.accounts.rows[account.to_u64()], row, failed)
+    add_call(mut s.providers.rows[provider.to_u64()], row, failed)
+    add_call(mut s.sessions.rows[session.to_u64()], row, failed)
+    add_call(mut s.day_rows[day.to_u64()], row, failed)
+    add_call(mut s.outcomes.rows[outcome.to_u64()], row, failed)
     s.samples.push(Sample {
         us: row.us, rss_kb: row.rss_kb, tool, project, cmd, model, account,
         provider, session, day, outcome, route,
     })
     s.total.total_calls += 1
-    if row.exit != 0 { s.total.total_errors += 1 }
+    if failed { s.total.total_errors += 1 }
     s.total.total_us = s.total.total_us.saturating_add(row.us)
     s.total.total_out_bytes = s.total.total_out_bytes.saturating_add(row.out_bytes)
     s.total.total_est_tokens = s.total.total_est_tokens.saturating_add(row.est_tokens)
@@ -429,7 +490,7 @@ priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.s
             s.total.malformed_lines += 1
             continue
         }
-        if selected(row, w, q) { add_row(mut s, row, q.errors_only) }
+        if selected(row, w, q) { add_row(mut s, row, q) }
     }
 }
 
@@ -441,7 +502,10 @@ priv fn tool_rows(g: Groups, times: Vec<Ranks>, rss: Vec<Ranks>, top_n: u64) -> 
     let out = Vec.with_capacity<ToolStats>(g.rows.len())
     for i in 0..g.rows.len() {
         let t = g.rows[i]
+        let cold = t.cold_under + t.cold_over
         out.push(ToolStats {
+            cold_under: t.cold_under, cold_over: t.cold_over,
+            cold_under_pct: percent(t.cold_under, cold), cold_over_pct: percent(t.cold_over, cold),
             name: name_at(g, i), calls: t.calls, errors: t.errors, total_us: t.total_us,
             p50_us: times[i].p50, p95_us: times[i].p95, p50_rss_kb: rss[i].p50, max_rss_kb: t.max_rss_kb,
             total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens,
@@ -521,7 +585,7 @@ priv fn shim_counts(len: u64, samples: Vec<Sample>, id: |Sample| -> u32) -> (Vec
 }
 
 priv fn is_shim_rated(q: StatsQuery) -> bool {
-    q.tool.is_empty() && q.kind.is_empty() && q.outcome.is_empty() && !q.errors_only
+    q.tool.is_empty() && q.kind.is_empty() && q.outcome.is_empty() && !q.errors_only && !q.cold_only && !q.warm_only
 }
 
 priv fn attribution_rows(g: Groups, times: Vec<Ranks>, samples: Vec<Sample>, id: |Sample| -> u32,
@@ -600,7 +664,7 @@ pub fn query_stats(path: str, query: StatsQuery, now_ts: i64) -> StatsSummary ne
     if path.is_empty() {
         return StatsSummary {
             window_since_ts: if w.since == std.i64.MIN { .None } else { .Some(w.since) },
-            window_until_ts: w.until,
+            window_until_ts: w.until, sla_threshold_ms: query.sla_threshold_ms,
         }
     }
     let s = Scan {}
@@ -610,6 +674,12 @@ pub fn query_stats(path: str, query: StatsQuery, now_ts: i64) -> StatsSummary ne
     let total = std.mem.take(mut s.total)
     total.window_since_ts = if w.since == std.i64.MIN { .None } else { .Some(w.since) }
     total.window_until_ts = w.until
+    total.sla_threshold_ms = query.sla_threshold_ms
+    total.by_trace.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.trace_id.cmp(b.trace_id)]))
+    total.by_trace.truncate(limit(query.top_n))
+    for i in 0..total.by_trace.len() {
+        total.by_trace[i].total_ms = total.by_trace[i].total_us.to_f64() / 1000.0
+    }
     let times = rank_groups(s.samples, s.tools.rows, mut buf, |x| x.tool, |x| x.us)
     let rss = rank_groups(s.samples, s.tools.rows, mut buf, |x| x.tool, |x| x.rss_kb)
     total.by_tool = tool_rows(s.tools, times, rss, query.top_n)

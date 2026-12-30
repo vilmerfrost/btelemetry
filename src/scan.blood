@@ -6,6 +6,7 @@ priv struct Row {
     ts: i64, us: u64, rss_kb: u64, out_bytes: u64, est_tokens: u64, exit: u8,
     tool: [u8], cmd: [u8], project: [u8], model: [u8], account: [u8], provider: [u8],
     session: [u8], worktree: [u8], outcome: [u8],
+    trace_id: [u8], parent_tool: [u8], handle_kind: [u8], cache_state: [u8],
 }
 
 priv const FALLBACK: str = "-fallback"
@@ -135,10 +136,31 @@ priv fn own_row(raw: [u8]) -> Option<Row> from { raw } {
         outcome = quoted(raw, mut at)
         if !is_outcome(outcome) || !skip_text(raw, mut at, "\"") { return .None }
     }
+    let trace_id = raw[0..0]
+    if skip_text(raw, mut at, ",\"trace_id\":\"") {
+        trace_id = quoted(raw, mut at)
+        if !is_trace_id(trace_id) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    let parent_tool = raw[0..0]
+    if skip_text(raw, mut at, ",\"parent_tool\":\"") {
+        parent_tool = quoted(raw, mut at)
+        if !is_tool_token(parent_tool) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    let handle_kind = raw[0..0]
+    if skip_text(raw, mut at, ",\"handle_kind\":\"") {
+        handle_kind = quoted(raw, mut at)
+        if !is_tool_token(handle_kind) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    let cache_state = raw[0..0]
+    if skip_text(raw, mut at, ",\"cache_state\":\"") {
+        cache_state = quoted(raw, mut at)
+        if !is_cache_state(cache_state) || !skip_text(raw, mut at, "\"") { return .None }
+    }
     if at + 1 != raw.len() || raw[at] != '}' || !is_named(tool, cmd, project) { return .None }
     .Some(Row {
         ts: ts.to_i64(), us, rss_kb, out_bytes, est_tokens, exit: exit.to_u8(),
         tool, cmd, project, model, account, provider, session, worktree, outcome,
+        trace_id, parent_tool, handle_kind, cache_state,
     })
 }
 
@@ -161,6 +183,7 @@ priv fn cursor_row_raw(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.
         ts: 0, us: 0, rss_kb: 0, out_bytes: 0, est_tokens: 0, exit: 0,
         tool: none, cmd: none, project: none, model: none, account: none, provider: none,
         session: none, worktree: none, outcome: none,
+        trace_id: none, parent_tool: none, handle_kind: none, cache_state: none,
     }
     let seen = 0u32
     let c = std.json.Cursor.new(raw)
@@ -188,12 +211,20 @@ priv fn cursor_row_raw(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.
             7 if f.key_eq("session") => { row.session = text_of(raw, f.value, end)?; 4096 },
             8 if f.key_eq("worktree") => { row.worktree = text_of(raw, f.value, end)?; 8192 },
             7 if f.key_eq("outcome") => { row.outcome = text_of(raw, f.value, end)?; 16384 },
+            8 if f.key_eq("trace_id") => { row.trace_id = text_of(raw, f.value, end)?; 32768 },
+            11 if f.key_eq("parent_tool") => { row.parent_tool = text_of(raw, f.value, end)?; 65536 },
+            11 if f.key_eq("handle_kind") => { row.handle_kind = text_of(raw, f.value, end)?; 131072 },
+            11 if f.key_eq("cache_state") => { row.cache_state = text_of(raw, f.value, end)?; 262144 },
             _ => 0,
         }
         if seen & bit != 0 { fail std.Malformed { at: 0 } }
         seen = seen | bit
     }
     if !c.at_end() || seen & 511 != 511 || !is_named(row.tool, row.cmd, row.project) { fail std.Malformed { at: 0 } }
+    if !is_trace_id(row.trace_id) { row.trace_id = none }
+    if !is_tool_token(row.parent_tool) { row.parent_tool = none }
+    if !is_tool_token(row.handle_kind) { row.handle_kind = none }
+    if !is_cache_state(row.cache_state) { row.cache_state = none }
     row
 }
 

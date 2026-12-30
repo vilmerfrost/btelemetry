@@ -36,6 +36,8 @@ priv fn open_log(path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs }
 priv fn append_line(path: str, line: str) needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno }
 {
+    // Refuse an oversized line before opening or rotating either generation.
+    if line.len() > RECORD_CAP { return }
     for attempt in 0..2 {
         let fd = open_log(path)?
         defer std.os.close_quiet(move fd)

@@ -72,14 +72,18 @@ pub struct Span {
     pub start_ns: i64,
     pub out_bytes: u64,
     pub outcome: str = "",
+    pub trace_id: str = "",
+    pub parent_tool: str = "",
+    pub handle_kind: str = "",
+    pub cache_state: str = "",
 }
 
 // One write of at most this many bytes, LF included. POSIX guarantees 512 for pipes.
 priv const RECORD_CAP: u64 = 512
 priv const ATTR_CAP: u64 = 48
 
-/// One log line. Empty optional fields leave no keys, so an unattributed
-/// record has the same bytes as in version 0.1.0.
+/// Empty optional fields leave no keys. With all of them empty, the bytes
+/// match version 0.1.0.
 @derive(std.Json)
 pub struct TelemetryEvent {
     pub ts: i64,
@@ -103,6 +107,14 @@ pub struct TelemetryEvent {
     pub worktree: str = "",
     @std.Json(omit_empty)
     pub outcome: str = "",
+    @std.Json(omit_empty)
+    pub trace_id: str = "",
+    @std.Json(omit_empty)
+    pub parent_tool: str = "",
+    @std.Json(omit_empty)
+    pub handle_kind: str = "",
+    @std.Json(omit_empty)
+    pub cache_state: str = "",
 }
 
 /// Who ran the call and in which session/worktree. A missing or refused value is empty.
@@ -249,8 +261,62 @@ pub fn env_attribution() -> Attribution needs { std.sys.Env } {
     }
 }
 
+// Preserve case for correlation. Check credentials on a separate lowercase copy.
+// Hex trace identifiers (including 32-byte digests) are common in pipelines.
+priv fn safe_correlation(raw: [u8]) -> bool {
+    let lower = std.text.ascii_lower_str(std.text.from_utf8_slice(raw) ?? return false)
+    let bytes: [u8] = lower
+    for i in 0..bytes.len() {
+        if i > 0 && (is_lower(bytes[i - 1]) || is_digit(bytes[i - 1])) { continue }
+        for prefix in TOKEN_PREFIXES {
+            if std.bytes.starts_with(bytes[i..], prefix) { return false }
+        }
+    }
+    for marker in ["bearer:", "secret:", "password:", "token:", "api_key:", "api-key:"] {
+        if lower.contains(marker) { return false }
+    }
+    if has_embedded_secret(lower) || (lower.starts_with("eyj") && lower.contains(".")) { return false }
+    if has_token_run(lower) {
+        for c in bytes {
+            if !is_digit(c) && !(c >= 'a' && c <= 'f') { return false }
+        }
+    }
+    true
+}
+
+priv fn is_trace_id(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw.len() > 64 || std.bytes.eq(raw, ".") || has_double_dot(raw) { return false }
+    for c in raw {
+        if !(is_lower(c) || is_upper(c) || is_digit(c) || c == '.' || c == '_' || c == ':' || c == '-') { return false }
+    }
+    safe_correlation(raw)
+}
+
+priv fn is_tool_token(raw: [u8]) -> bool { is_label(raw) && safe_correlation(raw) }
+
+priv fn tool_token(value: str) -> str {
+    if is_tool_token(value) { value.clone() } else { "" }
+}
+
+pub fn trace_id_label(value: str) -> str {
+    if is_trace_id(value) { value.clone() } else { "" }
+}
+
+priv fn is_cache_state(raw: [u8]) -> bool {
+    std.bytes.eq(raw, "cold") || std.bytes.eq(raw, "warm")
+}
+
+pub fn with_trace_id(mut s: Span, value: str) { s.trace_id = trace_id_label(value) }
+pub fn with_parent_tool(mut s: Span, value: str) { s.parent_tool = tool_token(value) }
+pub fn with_handle_kind(mut s: Span, value: str) { s.handle_kind = tool_token(value) }
+pub fn with_cache_hit(mut s: Span, hit: bool) { s.cache_state = if hit { "warm" } else { "cold" } }
+
+priv fn new_span(tool: str, cmd: str, start_ns: i64) -> Span {
+    Span { tool: label(tool), cmd: label(cmd), start_ns, out_bytes: 0 }
+}
+
 pub fn begin(tool: str, cmd: str) -> Span needs { std.sys.Clock } {
-    Span { tool: label(tool), cmd: label(cmd), start_ns: std.sys.Clock.now().to_i64(), out_bytes: 0 }
+    new_span(tool, cmd, std.sys.Clock.now().to_i64())
 }
 
 pub fn set_outcome(mut s: Span, outcome: Outcome) {
@@ -331,7 +397,7 @@ pub fn finish_with_bytes(s: Span, out_bytes: u64, exit_code: u8)
 {
     let start = std.num.max(s.start_ns, 0).to_u64()
     let us = std.sys.Clock.now().saturating_sub(start) / 1000
-    record_call_inner(s.tool, s.cmd, us, out_bytes, exit_code, s.outcome)
+    record_call_inner(s, us, out_bytes, exit_code, s.outcome)
 }
 
 pub fn finish_with_bytes_and_outcome(s: Span, out_bytes: u64, exit_code: u8, outcome: Outcome)
@@ -339,39 +405,43 @@ pub fn finish_with_bytes_and_outcome(s: Span, out_bytes: u64, exit_code: u8, out
 {
     let start = std.num.max(s.start_ns, 0).to_u64()
     let us = std.sys.Clock.now().saturating_sub(start) / 1000
-    record_call_inner(s.tool, s.cmd, us, out_bytes, exit_code, outcome_name(outcome))
+    record_call_inner(s, us, out_bytes, exit_code, outcome_name(outcome))
 }
 
 pub fn record_call(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
 {
-    record_call_inner(tool, cmd, us, out_bytes, exit_code, "")
+    record_call_inner(new_span(tool, cmd, 0), us, out_bytes, exit_code, "")
 }
 
 pub fn record_call_with_outcome(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8, outcome: Outcome)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
 {
-    record_call_inner(tool, cmd, us, out_bytes, exit_code, outcome_name(outcome))
+    record_call_inner(new_span(tool, cmd, 0), us, out_bytes, exit_code, outcome_name(outcome))
 }
 
-priv fn record_call_inner(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8, outcome: str)
+priv fn record_call_inner(s: Span, us: u64, out_bytes: u64, exit_code: u8, outcome: str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
 {
     if (std.sys.Env.var("BLOODTOOLS_TELEMETRY") ?? "") == "0" ||
         (std.sys.Env.var("BLOODTOOLS_NO_TELEMETRY") ?? "") == "1" { return }
     let path = default_log_path()
-    let name = label(tool)
+    let name = label(s.tool)
     if path.is_empty() || name.is_empty() { return }
     let cwd = current_dir()
     if cwd.is_empty() { return }
     let project = if cwd == (std.sys.Env.var("HOME") ?? "") { "" } else { project_at(cwd) }
     let who = env_attribution()
+    let trace = if s.trace_id.is_empty() { std.sys.Env.var("BLOODTOOLS_TRACE_ID") ?? "" } else { s.trace_id.clone() }
+    let parent = if s.parent_tool.is_empty() { std.sys.Env.var("BLOODTOOLS_PARENT_TOOL") ?? "" } else { s.parent_tool.clone() }
     let line = event_line(TelemetryEvent {
-        ts: std.sys.Clock.wall().ns / 1000000000, tool: move name, cmd: label(cmd),
+        ts: std.sys.Clock.wall().ns / 1000000000, tool: move name, cmd: label(s.cmd),
         project: move project, us, rss_kb: peak_rss_kb(), out_bytes,
         est_tokens: out_bytes / 4 + if out_bytes % 4 == 0 { 0u64 } else { 1u64 },
         exit: exit_code, model: who.model.clone(), account: who.account.clone(), provider: who.provider.clone(),
         session: who.session.clone(), worktree: who.worktree.clone(), outcome: outcome_label(outcome),
+        trace_id: trace_id_label(trace), parent_tool: tool_token(parent), handle_kind: tool_token(s.handle_kind),
+        cache_state: if is_cache_state(s.cache_state) { s.cache_state.clone() } else { "" },
     })
     try { append_line(path, line)? }
     catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }
@@ -382,7 +452,7 @@ priv fn record_call_inner(tool: str, cmd: str, us: u64, out_bytes: u64, exit_cod
 // critical optional labels in order so no event is ever lost or truncated mid-JSON.
 priv fn event_line(move event: TelemetryEvent) -> str {
     let line = std.json.encode(event)
-    for step in 0u64..8 {
+    for step in 0u64..9 {
         if line.len() < RECORD_CAP { break }
         let changed = match step {
             0 => {
@@ -395,10 +465,11 @@ priv fn event_line(move event: TelemetryEvent) -> str {
             },
             1 => if event.worktree.is_empty() { false } else { event.worktree = ""; true },
             2 => if event.session.is_empty() { false } else { event.session = ""; true },
-            3 => if event.outcome.is_empty() { false } else { event.outcome = ""; true },
+            3 => if event.handle_kind.is_empty() { false } else { event.handle_kind = ""; true },
             4 => if event.cmd.is_empty() { false } else { event.cmd = ""; true },
             5 => if event.provider.is_empty() { false } else { event.provider = ""; true },
             6 => if event.account.is_empty() { false } else { event.account = ""; true },
+            7 => if event.parent_tool.is_empty() { false } else { event.parent_tool = ""; true },
             _ => if event.model.is_empty() { false } else { event.model = ""; true },
         }
         if changed { line = std.json.encode(event) }

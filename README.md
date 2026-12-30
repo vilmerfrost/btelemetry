@@ -1,4 +1,4 @@
-# btelemetry 0.3.0
+# btelemetry 0.4.0
 
 Local CLI telemetry for Blood 0.0.28 on macOS arm64 and Linux x86_64.
 The library uses Blood and one C11 shim for peak RSS. It needs no daemon,
@@ -51,7 +51,35 @@ Use `Outcome.ExpectedMiss` when a lookup finds no value and that is normal.
 For example, a caller can record a missing Git configuration key with
 `finish_with_outcome(span, 1, .ExpectedMiss)`. This preserves exit code 1.
 The `--outcome expected_miss` filter selects only explicitly labeled calls.
-Exit-based counts and `errors_only` still include nonzero exits.
+A nonzero exit counts as an error unless the event says `expected_miss`.
+Misses stay in the call count and outcome breakdown. They count as successes
+in success rates and never enter `errors_only`, `by_error` or `top_failures`.
+
+## Connect calls across tools
+
+Set `BLOODTOOLS_TRACE_ID` for the chain and `BLOODTOOLS_PARENT_TOOL` for the
+immediate caller. All recording functions read both at write time. Nonempty
+span labels take precedence. A tool can also set all four fields.
+
+```blood
+let span = btelemetry.begin("bcode", "search")
+btelemetry.with_trace_id(mut span, "Run:42")
+btelemetry.with_parent_tool(mut span, "bprep")
+btelemetry.with_handle_kind(mut span, "cursor")
+btelemetry.with_cache_hit(mut span, false)
+btelemetry.finish(span, 0)
+```
+
+- `trace_id` preserves case and accepts 1–64 ASCII bytes from
+  `[A-Za-z0-9._:-]`. Use `trace_id_label` to validate it. A single dot,
+  double dots, paths and common credential patterns are rejected. Long
+  mixed alphanumeric runs are rejected except for hexadecimal IDs.
+- `parent_tool` and `handle_kind` use the 32-byte tool label rules below
+  with the same credential checks. Pass a kind such as `prep` or `diff`.
+  Never pass handle contents or secrets. Invalid labels are omitted.
+- `cache_state` is `cold` for a measured miss and `warm` for a hit. Leave
+  it unset when cache state is unknown. The key is then absent. A cache
+  miss and a lookup with outcome `expected_miss` are independent.
 
 ## Attribute calls
 
@@ -85,9 +113,9 @@ An empty value leaves no key. For an event that a program writes itself, use
 {"ts":1798537004,"tool":"btest","cmd":"pytest","project":"my-repo","us":950,"rss_kb":4112,"out_bytes":96,"est_tokens":24,"exit":1,"model":"claude-opus-5-6","account":"claude-personal","provider":"claude","session":"t3-9a374f44","worktree":"wt-wave1","outcome":"expected_red"}
 ```
 
-Lines from 0.1.0 and 0.2.0 stay valid and default missing optional fields to
-empty strings. An unattributed record with no outcome emits the exact bytes of
-version 0.1.0.
+Lines from 0.1.0, 0.2.x and 0.3.0 stay valid. Missing optional fields
+default to empty strings. A record with no optional labels emits the exact
+bytes of version 0.1.0.
 
 Use constant tool and command names from the CLI dispatcher. **Never pass
 argv, flags, paths, output or user input as labels.** Labels accept a lowercase
@@ -110,7 +138,8 @@ sensitive information. Disable recording in such folders.
   directory. Parent directory symlinks follow normal OS rules.
 - Each event uses one `O_APPEND` write of at most 512 bytes including LF. As a
   safeguard, a longer record first shortens the project, then drops worktree,
-  session, outcome, command, provider, account and model in order. The writer
+  session, handle kind, command, provider, account, parent tool and model in
+  order. The trace ID, cache state and outcome stay intact. The writer
   opens with `O_NOFOLLOW`, checks for a single-link regular file and enforces
   mode `0600`. It silently skips errors and never retries a short write.
 - Before a record would exceed 10 MiB, the writer renames the current file
@@ -133,8 +162,8 @@ let s = btelemetry.query_stats(btelemetry.default_log_path(), btelemetry.StatsQu
 ```
 
 `query_stats(path, query, now_ts)` reads both generations once over one frozen
-inclusive `[since, until]` window. When `top_n` is `0` (unrestricted), every
-breakdown (`by_model`, `by_account`, `by_provider`, `by_session`, `by_day`, and
+inclusive `[since, until]` window. When `top_n` is `0` (unrestricted), each
+listed breakdown (`by_model`, `by_account`, `by_provider`, `by_session`, `by_day`, and
 `by_outcome`) sums to `total_calls`; when `top_n` is set, each breakdown keeps
 at most `top_n` rows while `total_calls` still covers all matched calls. Every
 `StatsQuery` field is optional and filters intersect.
@@ -148,7 +177,10 @@ would exclude the record.
 | `tool`, `project`, `model`, `account`, `provider`, `session`, `worktree` | Exact names |
 | `kind` | Coarse class: `"tool"`, `"shim"`, or `"fallback"` |
 | `outcome` | Exact outcome label, such as `"expected_miss"`. Records without a label still use `ok`, `error` or `fallback`. |
-| `errors_only` | Calls with a nonzero exit code |
+| `trace_id` | Exact case-sensitive chain ID |
+| `cold_only`, `warm_only` | Only explicitly cold or warm calls. Setting both selects no calls. |
+| `sla_threshold_ms` | Strict upper bound in whole milliseconds, default 1000. Changes the cold counts without filtering calls. |
+| `errors_only` | Nonzero exits except explicit `expected_miss` |
 | `exclude_tmp` | `--exclude-tmp` skips names starting with `tmp`, `.tmp`, `bmerge-testcopy-` or `amem-summary-`, and names containing `.blood-tmp-`. Other dot directories such as `.demo` stay visible. |
 | `top_n` | The busiest rows of each breakdown (`by_day` keeps the most recent days). Totals still cover all calls. |
 
@@ -171,13 +203,25 @@ and these breakdowns:
 | `by_model`, `by_account`, `by_provider`, `by_session` | Model, account, provider, or session, with success and error rates, latency, tokens and shim hit rate. The empty name holds calls without attribution. |
 | `by_day` | UTC calendar day (`YYYY-MM-DD`) in chronological order, with latency, error rate, tokens and shim hit rate |
 | `by_outcome` | Effective outcome with call share and latency |
+| `by_trace` | Nonempty `trace_id`, with `calls`, distinct `tools` in first-seen order, `total_us`, `total_ms`, `errors` and `expected_miss` |
+
+Trace rows sort by descending calls, then ID. They sum call durations.
+Concurrent or nested calls can overlap. Untraced calls remain in the totals.
+
+For the cold SLA, read `cold_under`, `cold_over`, `cold_under_pct` and
+`cold_over_pct` on each tool or project. Only matched cold calls enter the
+denominator. Both percentages are zero with no cold samples. At the default
+`sla_threshold_ms`, 999,999 µs passes and 1,000,000 µs counts as over.
+Use `StatsQuery { cold_only: true, kind: "tool" }` to see cold tool latency
+without shim and fallback rows.
 
 The shim hit rate is the share of calls that Blood answered: calls to `bgit`,
 `bcode`, `btest` and `bjq`, direct ones included, against the `bshim` rows that
 the bloodtools shims log. A Blood attempt that a shim then retried counts only
 as a fallback. The retry must match the attempt's fallback label, project,
-model, account, provider and session within the fallback's time span.
-`tool`, `kind`, `outcome` and `errors_only` hide one side, so they give `.None`.
+model, account, provider, session and trace ID within the fallback's time span.
+`tool`, `kind`, `outcome`, `cold_only`, `warm_only` and `errors_only` can
+hide one side, so they give `.None`.
 Fallback rows without a reason come from old shims and never match an attempt.
 
 Latency uses monotonic microseconds. Peak RSS uses KiB. Percentiles use the
@@ -203,9 +247,12 @@ Missing logs are fine. Symlinks, multiply linked files and non-files fail with
 
 ## Verify
 
-Run `blood check`, `blood lint`, `blood test` and `bsynth scan --repo .`.
-Use `blood test --release --show-output` for the native RSS sample and the
-500-write benchmark. It verifies all records before reporting nanoseconds.
-The release target is a median below 50,000 ns.
+On macOS arm64 and Linux x86_64 run `blood check`, `blood lint`,
+`BLOOD_NO_VERDICT_CACHE=1 blood test`,
+`BLOOD_NO_VERDICT_CACHE=1 blood test --release` and `bsynth scan --repo . --json`.
+On macOS also run `blint check --repo . --pack blood --json` and
+`blint check --repo . --pack docs --json`. Add `--show-output` to the tests for
+the native RSS sample and the 500-write benchmark. It checks the correlated
+records and requires a median below 100 µs. The release goal is below 50 µs.
 
 MIT. See [LICENSE](LICENSE).

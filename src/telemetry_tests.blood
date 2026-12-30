@@ -163,10 +163,16 @@ test "500 finish calls persist 500 events" {
         defer std.r#test.TempDir.close(move tmp)?
         let path = tmp.join("events")?
         let times = Vec.with_capacity<u64>(500)
-        let env = std.sys.EnvMap.from([("BLOODTOOLS_TELEMETRY_FILE", path.clone())])?
+        let env = std.sys.EnvMap.from([
+            ("BLOODTOOLS_TELEMETRY_FILE", path.clone()),
+            ("BLOODTOOLS_TRACE_ID", "Wave:07"),
+            ("BLOODTOOLS_PARENT_TOOL", "bprep"),
+        ])?
         provide { std.sys.Env.Fixed(move env) } {
             for _ in 0..500 {
                 let s = begin("bgit", "commit")
+                with_handle_kind(mut s, "diff")
+                with_cache_hit(mut s, false)
                 let start = std.sys.Clock.now()
                 finish(s, 0)
                 times.push(std.sys.Clock.now() - start)
@@ -175,7 +181,11 @@ test "500 finish calls persist 500 events" {
         times.sort()
         let stats = load_stats(path, 0, "", "", std.i64.MAX)
         assert stats.total_calls == 500 && stats.malformed_lines == 0
-        std.sys.Stdio.eprintln("finish writes=500 median_ns=${(times[249] + times[250]) / 2} p95_ns=${times[474]}")
+        assert stats.by_trace.len() == 1 && stats.by_trace[0].calls == 500
+        assert stats.by_tool[0].cold_under + stats.by_tool[0].cold_over == 500
+        let median = (times[249] + times[250]) / 2
+        std.sys.Stdio.eprintln("finish writes=500 median_ns=$median p95_ns=${times[474]}")
+        assert median < 100000
     }
 }
 

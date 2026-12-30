@@ -34,6 +34,175 @@ test "old and new records share one log" {
     }
 }
 
+test "v04 historical JSON stays byte stable and has no implicit temperature" {
+    provide { std.sys.MemFs } {
+        let v02 = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":1,"exit":0,"model":"demo"}"#
+        let v03 = r#"{"ts":6,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":1,"exit":1,"session":"run","worktree":"test","outcome":"expected_miss"}"#
+        for line in [v02.clone(), v03.clone()] {
+            let e = std.json.decode<TelemetryEvent>(line)?
+            assert e.trace_id.is_empty() && e.parent_tool.is_empty() && e.handle_kind.is_empty() && e.cache_state.is_empty()
+            assert std.json.encode(e) == line && same_row(line)
+        }
+        std.sys.write_text("log", "$v02\n$v03\n")?
+        let s = query_stats("log", StatsQuery {}, 10)
+        assert s.total_calls == 2 && s.total_errors == 0 && s.by_trace.is_empty()
+        assert s.by_tool[0].cold_under == 0 && s.by_tool[0].cold_over_pct == 0.0
+        assert query_stats("log", StatsQuery { cold_only: true }, 10).total_calls == 0
+        assert query_stats("log", StatsQuery { warm_only: true }, 10).total_calls == 0
+    }
+}
+
+test "v04 cursor handles reordered, escaped and malformed correlation fields" {
+    let base = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":4,"exit":0"#
+    for tail in [r#","cache_state":"cold","trace_id":"X","parent_tool":"bprep","handle_kind":"prep"}"#,
+        r#","tr\u0061ce_id":"X","cache_state":"cold"}"#] {
+        let line = "$base$tail"
+        assert same_row(line)
+        let e = fast_row(line) ?? event("bad", "", 0)
+        assert e.trace_id == "X" && e.cache_state == "cold"
+    }
+    for tail in [r#","trace_id":"X","tr\u0061ce_id":"Y"}"#, r#","parent_tool":1}"#,
+        r#","handle_kind":false}"#, r#","cache_state":"warm","cache_state":"cold"}"#] {
+        assert same_row("$base$tail") && fast_row("$base$tail").is_none()
+    }
+    let invalid = r#","trace_id":"a/b","parent_tool":"P","handle_kind":"bad value","cache_state":"hot"}"#
+    assert same_row("$base$invalid")
+    let e = fast_row("$base$invalid") ?? event("bad", "", 0)
+    assert e.tool == "bgit" && e.trace_id.is_empty() && e.cache_state.is_empty()
+}
+
+test "v04 inheritance, overrides and privacy" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let max = std.text.join(["A" for _ in 0u64..64], "")
+        assert trace_id_label(max) == max
+        let bad = ["a/b", "a\\b", "foo..bar", "a b", "a@b", "ä", "$max-",
+            "SK-private", "Bearer:sample", "run:ghp_example", "demo.AKIAexample", "a1234567890123456789xyz"]
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            let span = begin("bcode", "search")
+            std.sys.Env.Test.set("BLOODTOOLS_TRACE_ID", "Wave:07.Run_1-a")
+            std.sys.Env.Test.set("BLOODTOOLS_PARENT_TOOL", "bprep")
+            record_call("bgit", "log", 3, 0, 0)
+            record_call_with_outcome("bgit", "config", 7, 0, 1, .ExpectedMiss)
+            finish(span, 0)
+            with_trace_id(mut span, "Other")
+            with_parent_tool(mut span, "bprove")
+            with_handle_kind(mut span, "cursor")
+            with_cache_hit(mut span, false)
+            finish_with_outcome(span, 1, .ExpectedMiss)
+            with_cache_hit(mut span, true)
+            finish_with_bytes(span, 42, 0)
+            for value in bad {
+                std.sys.Env.Test.set("BLOODTOOLS_TRACE_ID", value)
+                std.sys.Env.Test.set("BLOODTOOLS_PARENT_TOOL", value)
+                record_call("bgit", "log", 5, 0, 0)
+                span.trace_id = value.clone()
+                span.parent_tool = value.clone()
+                span.handle_kind = value.clone()
+                span.cache_state = value.clone()
+                finish(span, 0)
+            }
+        }
+        let lines = std.sys.Fs.read_text(path)?.trim().lines()
+        assert lines.len() == 5 + bad.len() * 2
+        for i in 0..lines.len() {
+            let e = std.json.decode<TelemetryEvent>(lines[i])?
+            assert same_row(lines[i]) && own_row(lines[i]).is_some()
+            if i < 3 {
+                assert e.trace_id == "Wave:07.Run_1-a" && e.parent_tool == "bprep"
+                assert e.cache_state.is_empty() && e.handle_kind.is_empty()
+            } else if i < 5 {
+                assert e.trace_id == "Other" && e.parent_tool == "bprove" && e.handle_kind == "cursor"
+                assert (i == 3 && e.cache_state == "cold" && e.outcome == "expected_miss") ||
+                    (i == 4 && e.cache_state == "warm")
+            } else {
+                assert e.trace_id.is_empty() && e.parent_tool.is_empty() && e.handle_kind.is_empty() && e.cache_state.is_empty()
+            }
+        }
+    }
+}
+
+test "v04 traces across rotations, cold SLA boundaries and expected misses" {
+    provide { std.sys.MemFs } {
+        let e = event("bgit", "config", 1)
+        e.trace_id = "Chain"
+        e.cache_state = "cold"
+        e.us = 999999
+        e.outcome = "expected_miss"
+        e.exit = 1
+        let log = ""
+        put(mut log, e)
+        std.sys.write_text("log.1", log)?
+        log = ""
+        e.us = 1000000
+        e.outcome = ""
+        put(mut log, e)
+        e.tool = "bcode"
+        e.cmd = "search"
+        e.cache_state = "warm"
+        e.us = 2
+        e.exit = 0
+        put(mut log, e)
+        e.trace_id = "chain"
+        put(mut log, e)
+        e.project = "demo.blood-tmp-a"
+        e.cache_state = "cold"
+        put(mut log, e)
+        std.sys.write_text("log", log)?
+        let q = StatsQuery { exclude_tmp: true }
+        let s = query_stats("log", q, 10)
+        assert s.total_calls == 4 && s.total_errors == 1 && s.by_trace.len() == 2
+        let t = s.by_trace[0]
+        assert t.trace_id == "Chain" && t.calls == 3 && t.tools == ["bgit", "bcode"]
+        assert t.total_us == 2000001 && t.total_ms == 2000.001 && t.errors == 1 && t.expected_miss == 1
+        assert s.by_trace[1].trace_id == "chain" && s.by_trace[1].calls == 1
+        let g = s.by_tool[0]
+        assert g.calls == 2 && g.errors == 1 && s.sla_threshold_ms == 1000
+        assert g.cold_under == 1 && g.cold_over == 1 && g.cold_under_pct == 50.0 && g.cold_over_pct == 50.0
+        assert s.by_tool[1].cold_under == 0 && s.by_tool[1].cold_over == 0
+        assert s.by_project[0].errors == 1 && s.by_day[0].errors == 1 && s.by_model[0].errors == 1
+        assert s.by_session[0].errors == 1 && s.by_account[0].errors == 1 && s.by_provider[0].errors == 1
+        assert s.by_error.len() == 1 && s.by_error[0].errors == 1 && s.top_failures[0].calls == 1
+        q.top_n = 1
+        assert query_stats("log", q, 10).by_trace.len() == 1
+        q.trace_id = "Chain"
+        q.warm_only = true
+        assert query_stats("log", q, 10).total_calls == 1
+        q.cold_only = true
+        assert query_stats("log", q, 10).total_calls == 0
+        q.warm_only = false
+        q.sla_threshold_ms = 1001
+        let cold = query_stats("log", q, 10)
+        assert cold.total_calls == 2 && cold.by_tool[0].cold_under_pct == 100.0 && cold.by_cmd[0].errors == 1
+        assert cold.by_model[0].shim_hit_rate_pct.is_none()
+        q.errors_only = true
+        let errors = query_stats("log", q, 10)
+        assert errors.total_calls == 1 && errors.by_error[0].error_rate_pct == 50.0
+        assert errors.by_trace[0].expected_miss == 0 && errors.by_outcome[0].outcome == "error"
+    }
+}
+
+test "v04 concurrent fallback probes stay within their trace" {
+    provide { std.sys.MemFs } {
+        let attempt = event("bgit", "status", 50)
+        attempt.trace_id = "one"
+        let fallback = event("bshim", "git-fallback:status", 50)
+        for trace in ["two", "one"] {
+            fallback.trace_id = trace.clone()
+            let log = ""
+            put(mut log, attempt)
+            put(mut log, fallback)
+            std.sys.write_text("log", log)?
+            let s = query_stats("log", StatsQuery {}, 100)
+            assert s.by_model[0].shim_fallbacks == 1
+            assert (s.by_model[0].shim_blood_calls == 0) == (trace == "one")
+        }
+    }
+}
+
 test "attribution labels" {
     for good in [
         "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-haiku-5-5",
@@ -202,6 +371,16 @@ test "every record fits 512 bytes and none is lost" {
         model: max48.clone(), account: max48.clone(), provider: max48.clone(),
         session: max48.clone(), worktree: max48.clone(), outcome: "expected_red",
     }
+    let chain = full.clone()
+    chain.trace_id = "$long$long"
+    chain.parent_tool = long.clone()
+    chain.handle_kind = long.clone()
+    chain.cache_state = "cold"
+    chain.outcome = "expected_miss"
+    let traced = event_line(move chain)
+    assert traced.len() <= 512
+    let retained = std.json.decode<TelemetryEvent>(traced)?
+    assert retained.trace_id == "$long$long" && retained.cache_state == "cold" && retained.outcome == "expected_miss"
     let capped = event_line(move full)
     assert capped.len() <= 512 && capped.ends_with("}\n")
     let decoded = std.json.decode<TelemetryEvent>(capped)?
@@ -455,7 +634,7 @@ test "scratch projects" {
     }
 }
 
-// The rules of version 0.3.0 on a full decode, without any fast path.
+// The rules of version 0.4.0 on a full decode, without any fast path.
 priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
     if raw.len() == 0 || raw.len() >= 512 { return .None }
     let e = std.json.decode<TelemetryEvent>(std.text.from_utf8_slice(raw) ?? return .None) ?? return .None
@@ -468,6 +647,10 @@ priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
     e.session = session_label(e.session)
     e.worktree = worktree_label(e.worktree)
     e.outcome = outcome_label(e.outcome)
+    e.trace_id = trace_id_label(e.trace_id)
+    e.parent_tool = tool_token(e.parent_tool)
+    e.handle_kind = tool_token(e.handle_kind)
+    if !is_cache_state(e.cache_state) { e.cache_state = "" }
     .Some(move e)
 }
 
@@ -479,6 +662,10 @@ priv fn owned(r: Row) -> TelemetryEvent {
         account: std.text.from_utf8_slice(r.account) ?? "?", provider: std.text.from_utf8_slice(r.provider) ?? "?",
         session: std.text.from_utf8_slice(r.session) ?? "?", worktree: std.text.from_utf8_slice(r.worktree) ?? "?",
         outcome: std.text.from_utf8_slice(r.outcome) ?? "?",
+        trace_id: std.text.from_utf8_slice(r.trace_id) ?? "?",
+        parent_tool: std.text.from_utf8_slice(r.parent_tool) ?? "?",
+        handle_kind: std.text.from_utf8_slice(r.handle_kind) ?? "?",
+        cache_state: std.text.from_utf8_slice(r.cache_state) ?? "?",
     }
 }
 
@@ -667,7 +854,7 @@ test "frozen window reconciliation, new groupings, filters and legacy compat" {
         log.push("{\"ts\":$day1,\"tool\":\"bgit\",\"cmd\":\"log\",\"project\":\"demo\",\"us\":100,\"rss_kb\":2048,\"out_bytes\":16,\"est_tokens\":4,\"exit\":0}\n")
         // Legacy v0.6.8 (v0.2.0) line inside window (missing session/worktree/outcome)
         log.push("{\"ts\":$day1,\"tool\":\"bcode\",\"cmd\":\"read\",\"project\":\"demo\",\"us\":200,\"rss_kb\":2048,\"out_bytes\":32,\"est_tokens\":8,\"exit\":1,\"model\":\"gpt-6.3-astra\",\"account\":\"codex-200\",\"provider\":\"codex\"}\n")
-        // New v0.3.0 lines with session, worktree, and bounded outcomes across days & providers
+        // Historical v0.3.0 lines with session, worktree, and bounded outcomes across days & providers
         let e1 = event("btest", "pytest", day2)
         e1.exit = 1
         e1.model = "claude-opus-5-6"
