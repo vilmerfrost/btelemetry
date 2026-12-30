@@ -385,7 +385,8 @@ priv fn event_line(move event: TelemetryEvent) -> str {
             0 => {
                 if event.project.is_empty() { false } else {
                     let keep = event.project.len().saturating_sub(line.len() + 1 - RECORD_CAP)
-                    event.project = event.project[0..event.project.floor_char_boundary(keep)].clone()
+                    let cut = event.project[0..event.project.floor_char_boundary(keep)].clone()
+                    event.project = if cut == "." || cut == ".." { "" } else { move cut }
                     true
                 }
             },

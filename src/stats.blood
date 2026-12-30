@@ -252,8 +252,13 @@ priv struct Scan {
     latest: Vec<u64> = [],
 }
 
-priv fn day_row_of(mut s: Scan, ts: i64) -> u32 {
+priv fn day_key_of(ts: i64) -> i64 {
     let d = utc_day_number(ts)
+    if d < std.time.CIVIL_MIN_DAY || d > std.time.CIVIL_MAX_DAY { std.i64.MIN } else { d }
+}
+
+priv fn day_row_of(mut s: Scan, ts: i64) -> u32 {
+    let d = day_key_of(ts)
     if s.day_index.lookup(d) is .Some(id) { return id }
     let id = s.day_rows.len().to_u32()
     s.day_index.insert(d, id)
@@ -547,8 +552,13 @@ priv fn day_stats_rows(keys: Vec<i64>, rows: Vec<Tally>, times: Vec<Ranks>, samp
 {
     let (blood, fallbacks) = shim_counts(rows.len(), samples, |x| x.day)
     let rated = is_shim_rated(q)
-    let out = Vec.with_capacity<DayStats>(rows.len())
-    for i in 0..rows.len() {
+    let order = Vec.with_capacity<u64>(rows.len())
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by(|a, b| keys[a].cmp(keys[b]))
+    let start = if q.top_n > 0 && order.len() > q.top_n { order.len() - q.top_n } else { 0u64 }
+    let out = Vec.with_capacity<DayStats>(order.len() - start)
+    for pos in start..order.len() {
+        let i = order[pos]
         let t = rows[i]
         let shims = blood[i] + fallbacks[i]
         out.push(DayStats {
@@ -559,10 +569,6 @@ priv fn day_stats_rows(keys: Vec<i64>, rows: Vec<Tally>, times: Vec<Ranks>, samp
             shim_blood_calls: blood[i], shim_fallbacks: fallbacks[i],
             shim_hit_rate_pct: if rated && shims > 0 { .Some(percent(blood[i], shims)) } else { .None },
         })
-    }
-    out.sort_by(|a, b| a.day.cmp(b.day))
-    if q.top_n > 0 && out.len() > q.top_n {
-        return out.slice(out.len() - q.top_n, out.len())
     }
     move out
 }

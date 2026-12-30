@@ -759,3 +759,42 @@ test "concurrent fallback probe matching respects session" {
         assert s.by_session[1].shim_fallbacks == 1 && s.by_session[1].shim_hit_rate_pct == .Some(0.0)
     }
 }
+
+test "project shortening never produces invalid dot project names" {
+    provide { std.sys.MemFs } {
+        let t32 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let l48 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        for proj in [".demo", "..demo"] {
+            let line = event_line(TelemetryEvent {
+                ts: 1798624800, tool: t32.clone(), cmd: t32.clone(), project: proj.clone(),
+                us: 100000000, rss_kb: 2048, out_bytes: 8, est_tokens: 2, exit: 1,
+                model: l48.clone(), account: l48.clone(), provider: l48.clone(),
+                session: l48.clone(), worktree: l48.clone(), outcome: "expected_red",
+            })
+            assert line.len() <= RECORD_CAP
+            let decoded = std.json.decode<TelemetryEvent>(line)?
+            assert decoded.project != "." && decoded.project != ".."
+            std.sys.write_text("log", line)?
+            let s = query_stats("log", StatsQuery {}, 1798624900)
+            assert s.total_calls == 1 && s.malformed_lines == 0
+        }
+    }
+}
+
+test "extreme timestamps sort unknown before valid UTC days" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        put(mut log, event("bgit", "log", std.i64.MIN))
+        put(mut log, event("bgit", "log", std.i64.MIN + 86400))
+        put(mut log, event("bgit", "log", 0))
+        put(mut log, event("bgit", "log", std.i64.MAX))
+        std.sys.write_text("log", log)?
+        let all = query_stats("log", StatsQuery {}, std.i64.MAX)
+        assert all.total_calls == 4
+        assert [d.day.clone() for d in all.by_day] == ["unknown", "1970-01-01"]
+        assert [d.calls for d in all.by_day] == [3u64, 1]
+        let top1 = query_stats("log", StatsQuery { top_n: 1 }, std.i64.MAX)
+        assert top1.total_calls == 4
+        assert [d.day.clone() for d in top1.by_day] == ["1970-01-01"]
+    }
+}

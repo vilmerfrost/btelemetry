@@ -126,9 +126,11 @@ let s = btelemetry.query_stats(btelemetry.default_log_path(), btelemetry.StatsQu
 ```
 
 `query_stats(path, query, now_ts)` reads both generations once over one frozen
-inclusive `[since, until]` window, guaranteeing identical total call counts
-across `by_model`, `by_account`, `by_provider`, `by_session`, `by_day`, and
-`by_outcome`. Every `StatsQuery` field is optional and filters intersect.
+inclusive `[since, until]` window. When `top_n` is `0` (unrestricted), every
+breakdown (`by_model`, `by_account`, `by_provider`, `by_session`, `by_day`, and
+`by_outcome`) sums to `total_calls`; when `top_n` is set, each breakdown keeps
+at most `top_n` rows while `total_calls` still covers all matched calls. Every
+`StatsQuery` field is optional and filters intersect.
 Readers decode escaped JSON keys before checking for duplicate fields and wrong
 value types. A failed decode counts as one malformed line, even when a filter
 would exclude the record.
