@@ -142,8 +142,7 @@ The shim hit rate is the share of calls that Blood answered: calls to `bgit`,
 `bcode`, `btest` and `bjq`, direct ones included, against the `bshim` rows that
 the bloodtools shims log. A Blood attempt that a shim then retried counts only
 as a fallback. The retry must match the attempt's fallback label, project,
-model, account and provider within the fallback's time span. For `bgit init`,
-only exit 2 or 4 with empty stdout qualifies. Exit 3 qualifies for `bgit add` only.
+model, account and provider within the fallback's time span.
 `tool` and `errors_only` hide one side, so they give `.None`.
 Fallback rows without a reason come from old shims and never match an attempt.
 

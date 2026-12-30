@@ -190,7 +190,7 @@ priv fn retry_label(row: Row) -> str {
         if std.bytes.eq(row.cmd, "rev-parse") && row.exit == 0 { return "git-fallback:branch" }
         if std.bytes.eq(row.cmd, "rev-parse") && unanswered { return "git-fallback:rev-parse" }
         if std.bytes.eq(row.cmd, "add") && (unanswered || row.exit == 3) { return "git-fallback:add" }
-        if std.bytes.eq(row.cmd, "init") && unanswered { return "git-fallback:init" }
+        if std.bytes.eq(row.cmd, "init") && (unanswered || row.exit == 3) { return "git-fallback:init" }
     } else if std.bytes.eq(row.tool, "bjq") {
         if std.bytes.eq(row.cmd, "query") && row.exit != 0 && row.exit != 1 && row.exit != 4 { return "jq-fallback:retry" }
     } else if std.bytes.eq(row.tool, "btest") {
