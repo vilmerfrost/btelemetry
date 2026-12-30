@@ -102,7 +102,7 @@ pub struct DayStats {
     pub shim_hit_rate_pct: Option<f64>,
 }
 
-/// One bounded outcome bucket (`ok`, `error`, `expected_red`, `refused`, `timeout`, `fallback`).
+/// Calls grouped by effective outcome, including explicitly recorded lookup misses.
 pub struct OutcomeStats {
     pub outcome: str,
     pub calls: u64,
@@ -152,7 +152,7 @@ pub struct StatsQuery {
     pub worktree: str = "",
     /// Coarse event kind: `"tool"`, `"shim"`, or `"fallback"`. Empty selects all.
     pub kind: str = "",
-    /// Bounded outcome: `"ok"`, `"error"`, `"expected_red"`, `"refused"`, `"timeout"`, or `"fallback"`.
+    /// Exact label from `outcome_name`, such as `"expected_miss"`. Empty selects all.
     pub outcome: str = "",
     pub errors_only: bool = false,
     /// Skips the projects that `is_tmp_project` names.
@@ -162,13 +162,13 @@ pub struct StatsQuery {
     pub top_n: u64 = 0,
 }
 
-/// Scratch directories that tools create and delete: `tmp*`, `bmerge-testcopy-*`
-/// and `amem-summary-*`.
+/// Matches `tmp*`, `.tmp*`, `bmerge-testcopy-*`, `amem-summary-*` and `*.blood-tmp-*`.
 pub fn is_tmp_project(name: str) -> bool { is_tmp(name) }
 
 priv fn is_tmp(raw: [u8]) -> bool {
-    std.bytes.starts_with(raw, "tmp") || std.bytes.starts_with(raw, "bmerge-testcopy-") ||
-        std.bytes.starts_with(raw, "amem-summary-")
+    std.bytes.starts_with(raw, "tmp") || std.bytes.starts_with(raw, ".tmp") ||
+        std.bytes.starts_with(raw, "bmerge-testcopy-") || std.bytes.starts_with(raw, "amem-summary-") ||
+        std.bytes.find(raw, 0, raw.len(), ".blood-tmp-") < raw.len()
 }
 
 // How a call relates to the shims: Blood answered it, a stock tool did, or Blood tried

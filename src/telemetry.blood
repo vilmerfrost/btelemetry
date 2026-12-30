@@ -9,8 +9,8 @@ pub fn peak_rss_kb() -> u64 needs { TelemetrySys } {
     TelemetrySys.rss()
 }
 
-/// Bounded outcome classification so callers can distinguish expected red tests,
-/// policy refusals, timeouts, and shim fallbacks from unexpected errors.
+/// Callers can distinguish expected test failures and lookup misses from
+/// unexpected errors while keeping the original exit code.
 @derive(Copy, Eq)
 pub enum Outcome {
     Ok,
@@ -19,6 +19,7 @@ pub enum Outcome {
     Refused,
     Timeout,
     Fallback,
+    ExpectedMiss,
 }
 
 pub fn outcome_name(o: Outcome) -> str {
@@ -29,6 +30,7 @@ pub fn outcome_name(o: Outcome) -> str {
         .Refused => "refused",
         .Timeout => "timeout",
         .Fallback => "fallback",
+        .ExpectedMiss => "expected_miss",
     }
 }
 
@@ -41,26 +43,27 @@ pub fn parse_outcome(value: str) -> Option<Outcome> {
         if !(is_lower(b) || b == '_') { return .None }
         buf.push_byte(b)
     }
-    let s = buf.view_of()
+    stored_outcome(buf.view_of())
+}
+
+priv fn stored_outcome(s: [u8]) -> Option<Outcome> {
     if std.bytes.eq(s, "ok") { return .Some(.Ok) }
     if std.bytes.eq(s, "error") { return .Some(.Error) }
     if std.bytes.eq(s, "expected_red") { return .Some(.ExpectedRed) }
     if std.bytes.eq(s, "refused") { return .Some(.Refused) }
     if std.bytes.eq(s, "timeout") { return .Some(.Timeout) }
     if std.bytes.eq(s, "fallback") { return .Some(.Fallback) }
+    if std.bytes.eq(s, "expected_miss") { return .Some(.ExpectedMiss) }
     .None
 }
 
-/// Normalizes a bounded outcome label (`ok`, `error`, `expected_red`, `refused`,
-/// `timeout`, `fallback`) to lowercase, or returns "" for anything else.
+/// Returns the lowercase label of a recognized Outcome, or "" for anything else.
 pub fn outcome_label(value: str) -> str {
     if parse_outcome(value) is .Some(o) { outcome_name(o) } else { "" }
 }
 
 priv fn is_outcome(raw: [u8]) -> bool {
-    std.bytes.eq(raw, "ok") || std.bytes.eq(raw, "error") ||
-        std.bytes.eq(raw, "expected_red") || std.bytes.eq(raw, "refused") ||
-        std.bytes.eq(raw, "timeout") || std.bytes.eq(raw, "fallback")
+    stored_outcome(raw).is_some()
 }
 
 pub struct Span {

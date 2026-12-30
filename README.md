@@ -42,9 +42,16 @@ Use `finish_with_bytes(span, bytes, code)` to replace the count,
 `set_outcome(mut span, outcome)` / `finish_with_outcome(span, code, outcome)` /
 `finish_with_bytes_and_outcome(span, bytes, code, outcome)` /
 `record_call_with_outcome(tool, cmd, us, bytes, code, outcome)` to record a
-bounded outcome (`ok`, `error`, `expected_red`, `refused`, `timeout`, `fallback`),
+bounded outcome (`ok`, `error`, `expected_red`, `expected_miss`, `refused`,
+`timeout`, `fallback`),
 or `record_call(tool, cmd, us, bytes, code)` for a premeasured call.
 Use zero for unknown output. Token estimates round bytes divided by four up.
+
+Use `Outcome.ExpectedMiss` when a lookup finds no value and that is normal.
+For example, a caller can record a missing Git configuration key with
+`finish_with_outcome(span, 1, .ExpectedMiss)`. This preserves exit code 1.
+The `--outcome expected_miss` filter selects only explicitly labeled calls.
+Exit-based counts and `errors_only` still include nonzero exits.
 
 ## Attribute calls
 
@@ -140,9 +147,9 @@ would exclude the record.
 | `days`, `since_ts`, `until_ts` | An inclusive window in Unix seconds. The later start wins. The end defaults to `now_ts`. |
 | `tool`, `project`, `model`, `account`, `provider`, `session`, `worktree` | Exact names |
 | `kind` | Coarse class: `"tool"`, `"shim"`, or `"fallback"` |
-| `outcome` | Bounded outcome: `"ok"`, `"error"`, `"expected_red"`, `"refused"`, `"timeout"`, or `"fallback"` (derived safely for historical lines without `outcome`) |
+| `outcome` | Exact outcome label, such as `"expected_miss"`. Records without a label still use `ok`, `error` or `fallback`. |
 | `errors_only` | Calls with a nonzero exit code |
-| `exclude_tmp` | Skips projects named `tmp*`, `bmerge-testcopy-*` or `amem-summary-*` |
+| `exclude_tmp` | `--exclude-tmp` skips names starting with `tmp`, `.tmp`, `bmerge-testcopy-` or `amem-summary-`, and names containing `.blood-tmp-`. Other dot directories such as `.demo` stay visible. |
 | `top_n` | The busiest rows of each breakdown (`by_day` keeps the most recent days). Totals still cover all calls. |
 
 `parse_duration` returns seconds for a whole number with a unit: `s`, `m`, `h`,
@@ -163,7 +170,7 @@ and these breakdowns:
 | `top_failures` | Tool, command and exit code |
 | `by_model`, `by_account`, `by_provider`, `by_session` | Model, account, provider, or session, with success and error rates, latency, tokens and shim hit rate. The empty name holds calls without attribution. |
 | `by_day` | UTC calendar day (`YYYY-MM-DD`) in chronological order, with latency, error rate, tokens and shim hit rate |
-| `by_outcome` | Effective outcome (`ok`, `error`, `expected_red`, `refused`, `timeout`, `fallback`) with call share and latency |
+| `by_outcome` | Effective outcome with call share and latency |
 
 The shim hit rate is the share of calls that Blood answered: calls to `bgit`,
 `bcode`, `btest` and `bjq`, direct ones included, against the `bshim` rows that

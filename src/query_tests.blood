@@ -91,6 +91,7 @@ test "attribution labels" {
     }
     for (raw, want) in [
         ("ok", "ok"), ("OK", "ok"), ("error", "error"), ("expected_red", "expected_red"),
+        ("expected_miss", "expected_miss"), ("EXPECTED_MISS", "expected_miss"),
         ("EXPECTED_RED", "expected_red"), ("refused", "refused"), ("timeout", "timeout"), ("fallback", "fallback"),
     ] {
         assert outcome_label(raw) == want && parse_outcome(raw).is_some()
@@ -132,6 +133,31 @@ test "environment attribution reaches the log and bad values do not cost the eve
     }
 }
 
+test "expected_miss survives recording and the outcome filter" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            record_call_with_outcome("bgit", "config", 7, 0, 1, .ExpectedMiss)
+            record_call("bgit", "config", 11, 0, 1)
+        }
+        let lines = std.sys.Fs.read_text(path)?.trim().lines()
+        assert lines.len() == 2 && lines[0].ends_with(r#","exit":1,"outcome":"expected_miss"}"#)
+        assert own_row(lines[0]).is_some() && same_row(lines[0])
+        let all = query_stats(path, StatsQuery {}, std.i64.MAX)
+        assert all.total_calls == 2 && all.by_outcome.len() == 2 && all.malformed_lines == 0
+        // Match the CLI's --outcome expected_miss normalization.
+        let parsed = parse_outcome("expected_miss") ?? .Error
+        assert parsed == .ExpectedMiss
+        let misses = query_stats(path, StatsQuery { outcome: outcome_name(parsed) }, std.i64.MAX)
+        assert misses.total_calls == 1 && misses.total_us == 7
+        assert misses.by_outcome.len() == 1 && misses.by_outcome[0].outcome == "expected_miss"
+        let errors = query_stats(path, StatsQuery { outcome: "error" }, std.i64.MAX)
+        assert errors.total_calls == 1 && errors.total_us == 11
+    }
+}
 test "every record fits 512 bytes and none is lost" {
     let long = std.text.join(["x" for _ in 0u64..32], "")
     let widest = TelemetryEvent {
@@ -403,19 +429,29 @@ test "large groups keep exact nearest ranks" {
 }
 
 test "scratch projects" {
-    for name in ["tmp", "tmp.Ab12", "tmpdir", "bmerge-testcopy-x1", "amem-summary-9"] { assert is_tmp_project(name) }
-    for name in ["", "bmerge", "amem", "my-tmp", "bmerge-testcop", "Tmp"] { assert !is_tmp_project(name) }
+    for name in [
+        "tmp", "tmp.Ab12", "tmpdir", "bmerge-testcopy-x1", "amem-summary-9",
+        ".blint-branch.blood-tmp-abc", "probe.blood-tmp-123", ".tmp-probe",
+    ] { assert is_tmp_project(name) }
+    for name in [
+        "", "bmerge", "amem", "my-tmp", "bmerge-testcop", "Tmp",
+        ".demo", ".github", "bloodtools", "probe.blood-tmp", "probe-blood-tmp-abc",
+    ] { assert !is_tmp_project(name) }
     provide { std.sys.MemFs } {
         let log = ""
-        for name in ["demo", "tmp.Ab12", "bmerge-testcopy-x1", "amem-summary-9", ""] {
+        let projects = [
+            "demo", "tmp.Ab12", "bmerge-testcopy-x1", "amem-summary-9", "",
+            ".blint-branch.blood-tmp-abc", ".tmp-probe", ".demo", "bloodtools",
+        ]
+        for name in projects {
             let e = event("bgit", "log", 5)
             e.project = name.clone()
             put(mut log, e)
         }
         std.sys.write_text("log", log)?
-        assert query_stats("log", StatsQuery {}, 10).by_project.len() == 5
+        assert query_stats("log", StatsQuery {}, 10).by_project.len() == projects.len()
         let s = query_stats("log", StatsQuery { exclude_tmp: true }, 10)
-        assert s.total_calls == 2 && [p.name.clone() for p in s.by_project] == ["demo", ""]
+        assert s.total_calls == 4 && [p.name.clone() for p in s.by_project] == ["demo", "", ".demo", "bloodtools"]
     }
 }
 

@@ -13,6 +13,11 @@ symbols with `blood show` and check `blood map --hotspots`.
   limits (`<= 512`), opt-outs, link checks, private permissions, one write per
   record and one backup. Never capture argv. Lines from 0.1.0 and 0.2.0 must
   stay readable, and a record without optional fields must keep the 0.1.0 bytes.
+- Keep `Outcome.ExpectedMiss` (`expected_miss`) explicit. Never infer a miss
+  from exit 1. Preserve the exit code and the 0.3.0 outcome labels.
+- Keep `--exclude-tmp` and `is_tmp_project` in sync. Match `tmp*`, `.tmp*`,
+  `bmerge-testcopy-*`, `amem-summary-*` and `*.blood-tmp-*`. Keep other dot
+  directories such as `.github` visible.
 - `begin` needs only Clock. Read the environment when recording.
 - `own_row` is a fast path. It may refuse a valid line, but must never accept
   one that `cursor_row` refuses. Keep the comparison with a full decode.
