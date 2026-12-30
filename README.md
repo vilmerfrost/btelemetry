@@ -1,4 +1,4 @@
-# btelemetry 0.2.0
+# btelemetry 0.3.0
 
 Local CLI telemetry for Blood 0.0.28 on macOS arm64 and Linux x86_64.
 The library uses Blood and one C11 shim for peak RSS. It needs no daemon,
@@ -38,8 +38,12 @@ pub fn main() fails { std.sys.IoError } {
 Start once. Finish once on every exit path with the CLI's actual exit code.
 Use `count_str(mut span, text)` or `add_out_bytes(mut span, n)` after a successful
 write. The optional `emit_out` callback keeps stdout access with the caller.
-Use `finish_with_bytes(span, bytes, code)` to replace the count or
-`record_call(tool, cmd, us, bytes, code)` for a premeasured call.
+Use `finish_with_bytes(span, bytes, code)` to replace the count,
+`set_outcome(mut span, outcome)` / `finish_with_outcome(span, code, outcome)` /
+`finish_with_bytes_and_outcome(span, bytes, code, outcome)` /
+`record_call_with_outcome(tool, cmd, us, bytes, code, outcome)` to record a
+bounded outcome (`ok`, `error`, `expected_red`, `refused`, `timeout`, `fallback`),
+or `record_call(tool, cmd, us, bytes, code)` for a premeasured call.
 Use zero for unknown output. Token estimates round bytes divided by four up.
 
 ## Attribute calls
@@ -49,26 +53,34 @@ functions read them, so the CLI needs no change.
 
 | Variable | JSON key | Example |
 |---|---|---|
-| `BLOODTOOLS_TELEMETRY_MODEL` | `model` | `gpt-6.3-astra` |
-| `BLOODTOOLS_TELEMETRY_ACCOUNT` | `account` | `work` |
-| `BLOODTOOLS_TELEMETRY_PROVIDER` | `provider` | `codex` |
+| `BLOODTOOLS_TELEMETRY_MODEL` | `model` | `claude-opus-5-6` |
+| `BLOODTOOLS_TELEMETRY_ACCOUNT` | `account` | `claude-personal` |
+| `BLOODTOOLS_TELEMETRY_PROVIDER` | `provider` | `claude` |
+| `BLOODTOOLS_TELEMETRY_SESSION` | `session` | `t3-9a374f44` |
+| `BLOODTOOLS_TELEMETRY_WORKTREE` | `worktree` | `wt-wave1` |
 
-A value holds 1 to 32 bytes from `[a-z0-9._-]`. Any other value is dropped, never
-repaired, and the call is still recorded. That covers uppercase letters, spaces,
-emails, paths, common token prefixes and runs of 20 or more mixed letters and
-digits. Use a short nickname for an account. An empty value leaves no key.
-For an event that a program writes itself, use `env_attribution()` and
-`attribution_label(value)`.
+`attribution_label` (used for model, account, and provider) safely strips one
+optional trailing bracket suffix such as `[1m]` or `[high]`, normalizes ASCII
+to lowercase, and accepts 1 to 48 bytes from `[a-z0-9._-]` starting with
+`[a-z0-9]`. `session_label` and `worktree_label` apply the same lowercase and
+length rules without bracket stripping and strictly reject raw filesystem paths.
+Any suspicious value — credentials (`sk-*`, `ghp_*`, `AKIA*`, `xox*`, etc.),
+emails, paths with `/`, `..`, whitespace, runs of 20+ mixed letters and digits,
+or blobs longer than 48 bytes — is rejected to `""` without dropping the event.
+An empty value leaves no key. For an event that a program writes itself, use
+`env_attribution()`, `attribution_label(value)`, `session_label(value)`,
+`worktree_label(value)`, and `outcome_label(value)`.
 
 ## Local data
 
 ```json
 {"ts":1798537000,"tool":"bgit","cmd":"commit","project":"my-repo","us":4120,"rss_kb":4208,"out_bytes":184,"est_tokens":46,"exit":0}
-{"ts":1798537004,"tool":"bgit","cmd":"log","project":"my-repo","us":950,"rss_kb":4112,"out_bytes":96,"est_tokens":24,"exit":0,"model":"gpt-6.3-astra","account":"work","provider":"codex"}
+{"ts":1798537004,"tool":"btest","cmd":"pytest","project":"my-repo","us":950,"rss_kb":4112,"out_bytes":96,"est_tokens":24,"exit":1,"model":"claude-opus-5-6","account":"claude-personal","provider":"claude","session":"t3-9a374f44","worktree":"wt-wave1","outcome":"expected_red"}
 ```
 
-The second line has attribution. Lines from 0.1.0 stay valid. Readers built with
-0.1.0 ignore the new keys, but count a line of 256 bytes or more as malformed.
+Lines from 0.1.0 and 0.2.0 stay valid and default missing optional fields to
+empty strings. An unattributed record with no outcome emits the exact bytes of
+version 0.1.0.
 
 Use constant tool and command names from the CLI dispatcher. **Never pass
 argv, flags, paths, output or user input as labels.** Labels accept a lowercase
@@ -89,11 +101,11 @@ sensitive information. Disable recording in such folders.
   `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl`, then
   `$HOME/.cache/bloodtools/telemetry.jsonl`. Use a dedicated file in a trusted
   directory. Parent directory symlinks follow normal OS rules.
-- Each event uses one `O_APPEND` write of at most 512 bytes including LF. Valid
-  labels always fit. As a safeguard, a longer record first shortens the project,
-  then drops the command, provider, account and model. The writer opens
-  with `O_NOFOLLOW`, checks for a single-link regular file and enforces mode
-  `0600`. It silently skips errors and never retries a short write.
+- Each event uses one `O_APPEND` write of at most 512 bytes including LF. As a
+  safeguard, a longer record first shortens the project, then drops worktree,
+  session, outcome, command, provider, account and model in order. The writer
+  opens with `O_NOFOLLOW`, checks for a single-link regular file and enforces
+  mode `0600`. It silently skips errors and never retries a short write.
 - Before a record would exceed 10 MiB, the writer renames the current file
   over `.1`. There is one backup. The 20 MiB combined limit holds for serial
   writers. With no locks, simultaneous writers can exceed the threshold or
@@ -103,31 +115,42 @@ sensitive information. Disable recording in such folders.
 
 ```blood
 let now = std.sys.Clock.wall().ns / 1000000000
+let w = btelemetry.parse_window("24h", "", now)?
 let s = btelemetry.query_stats(btelemetry.default_log_path(), btelemetry.StatsQuery {
-    since_ts: .Some(now - btelemetry.parse_duration("6h")?)
-    model: "gpt-6.3-astra"
+    since_ts: .Some(w.since_ts)
+    until_ts: .Some(w.until_ts)
+    model: "claude-opus-5-6"
     exclude_tmp: true
     top_n: 10
 }, now)
 ```
 
-`query_stats(path, query, now_ts)` reads both generations. Every `StatsQuery`
-field is optional and filters intersect. Readers decode escaped JSON keys before
-checking for duplicate fields and wrong value types. A failed decode counts as
-one malformed line, even when a filter would exclude the record.
+`query_stats(path, query, now_ts)` reads both generations once over one frozen
+inclusive `[since, until]` window, guaranteeing identical total call counts
+across `by_model`, `by_account`, `by_provider`, `by_session`, `by_day`, and
+`by_outcome`. Every `StatsQuery` field is optional and filters intersect.
+Readers decode escaped JSON keys before checking for duplicate fields and wrong
+value types. A failed decode counts as one malformed line, even when a filter
+would exclude the record.
 
 | Field | Selects |
 |---|---|
 | `days`, `since_ts`, `until_ts` | An inclusive window in Unix seconds. The later start wins. The end defaults to `now_ts`. |
-| `tool`, `project`, `model`, `account`, `provider` | Exact names |
+| `tool`, `project`, `model`, `account`, `provider`, `session`, `worktree` | Exact names |
+| `kind` | Coarse class: `"tool"`, `"shim"`, or `"fallback"` |
+| `outcome` | Bounded outcome: `"ok"`, `"error"`, `"expected_red"`, `"refused"`, `"timeout"`, or `"fallback"` (derived safely for historical lines without `outcome`) |
 | `errors_only` | Calls with a nonzero exit code |
 | `exclude_tmp` | Skips projects named `tmp*`, `bmerge-testcopy-*` or `amem-summary-*` |
-| `top_n` | The busiest rows of each breakdown. Totals still cover all calls. |
+| `top_n` | The busiest rows of each breakdown (`by_day` keeps the most recent days). Totals still cover all calls. |
 
 `parse_duration` returns seconds for a whole number with a unit: `s`, `m`, `h`,
-`d` or `w`. It fails with `std.Malformed` for zero, a missing unit and overflow.
+`d` or `w`. `parse_timestamp(text, now_ts)` accepts relative durations, RFC3339
+UTC/offset timestamps, UTC `YYYY-MM-DD` dates, or nonnegative Unix seconds.
+`parse_window(since, until, now_ts)` validates and returns a frozen `TimeWindow`.
+`utc_day_string(ts)` formats Unix seconds as UTC `YYYY-MM-DD`.
 
-The summary holds totals, the bytes read, the malformed lines before filtering
+The summary holds totals, the resolved frozen window (`window_since_ts`,
+`window_until_ts`), the bytes read, the malformed lines before filtering
 and these breakdowns:
 
 | Field | One row per |
@@ -136,14 +159,16 @@ and these breakdowns:
 | `by_cmd` | Tool and command, with errors and latency |
 | `by_error` | Tool and command that failed, with the error rate and the count of each exit code. `errors_only` does not distort the rate. |
 | `top_failures` | Tool, command and exit code |
-| `by_model`, `by_account` | Model or account, with success and error rates, latency, tokens and shim hit rate. The empty name holds calls without attribution. |
+| `by_model`, `by_account`, `by_provider`, `by_session` | Model, account, provider, or session, with success and error rates, latency, tokens and shim hit rate. The empty name holds calls without attribution. |
+| `by_day` | UTC calendar day (`YYYY-MM-DD`) in chronological order, with latency, error rate, tokens and shim hit rate |
+| `by_outcome` | Effective outcome (`ok`, `error`, `expected_red`, `refused`, `timeout`, `fallback`) with call share and latency |
 
 The shim hit rate is the share of calls that Blood answered: calls to `bgit`,
 `bcode`, `btest` and `bjq`, direct ones included, against the `bshim` rows that
 the bloodtools shims log. A Blood attempt that a shim then retried counts only
 as a fallback. The retry must match the attempt's fallback label, project,
-model, account and provider within the fallback's time span.
-`tool` and `errors_only` hide one side, so they give `.None`.
+model, account, provider and session within the fallback's time span.
+`tool`, `kind`, `outcome` and `errors_only` hide one side, so they give `.None`.
 Fallback rows without a reason come from old shims and never match an attempt.
 
 Latency uses monotonic microseconds. Peak RSS uses KiB. Percentiles use the
@@ -151,8 +176,7 @@ exact nearest rank. Sums saturate at the unsigned limit.
 
 `load_stats(path, days, tool, project, now_ts)` is the 0.1.0 call. It runs
 `query_stats` with these filters. Pass zero days for all history and empty
-strings for all names. It used to count `bshim` rows with a reason, such as
-`git-fallback:status`, as malformed. They now count as calls.
+strings for all names.
 
 ## Reset
 

@@ -226,13 +226,25 @@ test "mode repair, hard links and untrusted public fields" {
             std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
             let s = begin("btest", "run")
             s.cmd = "/private/argument"
+            s.outcome = "/private/outcome"
             finish(s, 1)
             assert (std.sys.Fs.stat(path)?.mode & 4095u16) == 384u16
             let line = std.sys.Fs.read_text(path)?
-            assert std.json.decode<TelemetryEvent>(line)?.cmd.is_empty()
+            let decoded = std.json.decode<TelemetryEvent>(line)?
+            assert decoded.cmd.is_empty() && decoded.outcome.is_empty()
+            let s2 = begin("bguard", "hook")
+            set_outcome(mut s2, .Refused)
+            finish(s2, 2)
+            finish_with_outcome(begin("btest", "pytest"), 1, .ExpectedRed)
+            record_call_with_outcome("bssh", "exec", 42, 0, 124, .Timeout)
+            let all = std.sys.Fs.read_text(path)?.trim().lines()
+            assert all.len() == 4
+            assert std.json.decode<TelemetryEvent>(all[1])?.outcome == "refused"
+            assert std.json.decode<TelemetryEvent>(all[2])?.outcome == "expected_red"
+            assert std.json.decode<TelemetryEvent>(all[3])?.outcome == "timeout"
             std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(tmp.join("alias")?))?
             finish(s, 2)
-            assert std.sys.Fs.read_text(path)? == line
+            assert std.sys.Fs.read_text(path)?.trim().lines().len() == 4
             assert (try reset_log(path)).is_err()
         }
     }

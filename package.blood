@@ -1,6 +1,6 @@
 Package {
     name: "btelemetry"
-    version: "0.2.0"
+    version: "0.3.0"
     caps: [.Clock, .Env, .Fs]
     test_caps: [.Stdio]
     ffi: Ffi {

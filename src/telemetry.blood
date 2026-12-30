@@ -9,17 +9,73 @@ pub fn peak_rss_kb() -> u64 needs { TelemetrySys } {
     TelemetrySys.rss()
 }
 
+/// Bounded outcome classification so callers can distinguish expected red tests,
+/// policy refusals, timeouts, and shim fallbacks from unexpected errors.
+@derive(Copy, Eq)
+pub enum Outcome {
+    Ok,
+    Error,
+    ExpectedRed,
+    Refused,
+    Timeout,
+    Fallback,
+}
+
+pub fn outcome_name(o: Outcome) -> str {
+    match o {
+        .Ok => "ok",
+        .Error => "error",
+        .ExpectedRed => "expected_red",
+        .Refused => "refused",
+        .Timeout => "timeout",
+        .Fallback => "fallback",
+    }
+}
+
+pub fn parse_outcome(value: str) -> Option<Outcome> {
+    let raw: [u8] = value
+    if raw.len() == 0 || raw.len() > 16 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw {
+        let b = to_lower_byte(c)
+        if !(is_lower(b) || b == '_') { return .None }
+        buf.push_byte(b)
+    }
+    let s = buf.view_of()
+    if std.bytes.eq(s, "ok") { return .Some(.Ok) }
+    if std.bytes.eq(s, "error") { return .Some(.Error) }
+    if std.bytes.eq(s, "expected_red") { return .Some(.ExpectedRed) }
+    if std.bytes.eq(s, "refused") { return .Some(.Refused) }
+    if std.bytes.eq(s, "timeout") { return .Some(.Timeout) }
+    if std.bytes.eq(s, "fallback") { return .Some(.Fallback) }
+    .None
+}
+
+/// Normalizes a bounded outcome label (`ok`, `error`, `expected_red`, `refused`,
+/// `timeout`, `fallback`) to lowercase, or returns "" for anything else.
+pub fn outcome_label(value: str) -> str {
+    if parse_outcome(value) is .Some(o) { outcome_name(o) } else { "" }
+}
+
+priv fn is_outcome(raw: [u8]) -> bool {
+    std.bytes.eq(raw, "ok") || std.bytes.eq(raw, "error") ||
+        std.bytes.eq(raw, "expected_red") || std.bytes.eq(raw, "refused") ||
+        std.bytes.eq(raw, "timeout") || std.bytes.eq(raw, "fallback")
+}
+
 pub struct Span {
     pub tool: str,
     pub cmd: str,
     pub start_ns: i64,
     pub out_bytes: u64,
+    pub outcome: str = "",
 }
 
 // One write of at most this many bytes, LF included. POSIX guarantees 512 for pipes.
 priv const RECORD_CAP: u64 = 512
+priv const ATTR_CAP: u64 = 48
 
-/// One log line. An empty attribution field leaves no key, so an unattributed
+/// One log line. Empty optional fields leave no keys, so an unattributed
 /// record has the same bytes as in version 0.1.0.
 @derive(std.Json)
 pub struct TelemetryEvent {
@@ -38,13 +94,21 @@ pub struct TelemetryEvent {
     pub account: str = "",
     @std.Json(omit_empty)
     pub provider: str = "",
+    @std.Json(omit_empty)
+    pub session: str = "",
+    @std.Json(omit_empty)
+    pub worktree: str = "",
+    @std.Json(omit_empty)
+    pub outcome: str = "",
 }
 
-/// Who ran the call. A missing or refused value is empty.
+/// Who ran the call and in which session/worktree. A missing or refused value is empty.
 pub struct Attribution {
     pub model: str = "",
     pub account: str = "",
     pub provider: str = "",
+    pub session: str = "",
+    pub worktree: str = "",
 }
 
 // Defense in depth for misplaced credentials. Labels must still be constants.
@@ -54,8 +118,10 @@ priv fn sensitive(value: str) -> bool {
         value.contains("xoxb-") || value.contains("AKIA")))
 }
 
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
 priv fn is_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn to_lower_byte(c: u8) -> u8 { if is_upper(c) { c + 32 } else { c } }
 
 priv fn is_label(raw: [u8]) -> bool {
     if raw.len() == 0 || raw.len() > 32 || !is_lower(raw[0]) { return false }
@@ -69,9 +135,11 @@ priv fn label(value: str) -> str {
     if is_label(value) { value.clone() } else { "" }
 }
 
-// Lowercase forms of the usual token prefixes. A value may hold no uppercase letter.
-priv const TOKEN_PREFIXES: [str; 14] = ["sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-    "github_pat_", "glpat-", "xox", "akia", "npm_"]
+// Lowercase forms of common token prefixes. Checked after lowercase normalization.
+priv const TOKEN_PREFIXES: [str; 15] = ["sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "github_pat_", "glpat-", "xox", "akia", "npm_", "hf_"]
+
+priv const EMBEDDED_SECRETS: [str; 6] = ["ghp_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "glpat-"]
 
 // A long unbroken mix of letters and digits is a key or a hash, never a model name.
 priv fn has_token_run(raw: [u8]) -> bool {
@@ -90,35 +158,100 @@ priv fn has_token_run(raw: [u8]) -> bool {
     false
 }
 
-priv fn is_attribution(raw: [u8]) -> bool {
-    if raw.len() == 0 || raw.len() > 32 { return false }
+priv fn has_double_dot(raw: [u8]) -> bool {
+    for i in 1..raw.len() {
+        if raw[i - 1] == '.' && raw[i] == '.' { return true }
+    }
+    false
+}
+
+priv fn has_embedded_secret(raw: [u8]) -> bool {
+    let s = std.text.from_utf8_slice(raw) ?? return true
+    for marker in EMBEDDED_SECRETS {
+        if s.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn is_stored_attribution(raw: [u8]) -> bool {
+    if raw.len() == 0 || raw.len() > ATTR_CAP { return false }
+    if !(is_lower(raw[0]) || is_digit(raw[0])) { return false }
     for c in raw {
         if !(is_lower(c) || is_digit(c) || c == '.' || c == '-' || c == '_') { return false }
     }
+    if has_double_dot(raw) { return false }
     for prefix in TOKEN_PREFIXES {
         if raw.len() >= prefix.len() && std.bytes.eq(raw[0..prefix.len()], prefix) { return false }
     }
-    !has_token_run(raw)
+    !has_token_run(raw) && !has_embedded_secret(raw)
 }
 
-/// Keeps a value of 1 to 32 bytes from `[a-z0-9._-]` and returns "" for anything
-/// else. It never repairs a value: a changed secret is still a secret.
+// Strips one optional trailing bracket tag such as `[1m]` or `[high]` when the tag
+// itself is 1..=12 safe ASCII identifier bytes. Rejects malformed or nested brackets.
+priv fn strip_bracket_suffix(raw: [u8]) -> Option<[u8]> from { raw } {
+    let open = std.bytes.find_byte(raw, 0, raw.len(), '[')
+    if open == raw.len() { return .Some(raw) }
+    if open == 0 || raw[raw.len() - 1] != ']' { return .None }
+    let tag = raw[open + 1..raw.len() - 1]
+    if tag.len() == 0 || tag.len() > 12 { return .None }
+    for c in tag {
+        if !(is_lower(c) || is_upper(c) || is_digit(c) || c == '.' || c == '-' || c == '_') { return .None }
+    }
+    .Some(raw[0..open])
+}
+
+priv fn normalize_attribution(raw: [u8], allow_bracket: bool) -> str {
+    if raw.len() == 0 || raw.len() > ATTR_CAP { return "" }
+    let base = if allow_bracket { strip_bracket_suffix(raw) ?? return "" } else { raw }
+    if base.len() == 0 { return "" }
+    let buf = std.bytes.Bytes.with_capacity(base.len())
+    for c in base {
+        let b = to_lower_byte(c)
+        if !(is_lower(b) || is_digit(b) || b == '.' || b == '-' || b == '_') { return "" }
+        buf.push_byte(b)
+    }
+    if !is_stored_attribution(buf.view_of()) { return "" }
+    buf.to_str() ?? ""
+}
+
+/// Normalizes a model, account, or provider label: strips an optional trailing
+/// bracket tag such as `[1m]` or `[high]`, lowercases ASCII, and accepts 1 to 48
+/// bytes of `[a-z0-9._-]` starting with `[a-z0-9]`. Returns "" for credentials,
+/// emails, paths, whitespace, `..`, or blobs longer than 48 bytes.
 pub fn attribution_label(value: str) -> str {
-    if is_attribution(value) { value.clone() } else { "" }
+    normalize_attribution(value, true)
 }
 
-/// Reads `BLOODTOOLS_TELEMETRY_MODEL`, `_ACCOUNT` and `_PROVIDER`. The recording
-/// functions call this. Use it for an event that a program writes itself.
+/// Validates a short session/thread/cohort label (1 to 48 bytes, lowercase `[a-z0-9._-]`,
+/// no paths, whitespace, brackets, or credentials).
+pub fn session_label(value: str) -> str {
+    normalize_attribution(value, false)
+}
+
+/// Validates a short worktree slug label (NEVER a raw filesystem path).
+pub fn worktree_label(value: str) -> str {
+    normalize_attribution(value, false)
+}
+
+/// Reads `BLOODTOOLS_TELEMETRY_MODEL`, `_ACCOUNT`, `_PROVIDER`, `_SESSION`, and
+/// `_WORKTREE`. The recording functions call this. Use it for an event that a
+/// program writes itself.
 pub fn env_attribution() -> Attribution needs { std.sys.Env } {
     Attribution {
         model: attribution_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_MODEL") ?? ""),
         account: attribution_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_ACCOUNT") ?? ""),
         provider: attribution_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_PROVIDER") ?? ""),
+        session: session_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_SESSION") ?? ""),
+        worktree: worktree_label(std.sys.Env.var("BLOODTOOLS_TELEMETRY_WORKTREE") ?? ""),
     }
 }
 
 pub fn begin(tool: str, cmd: str) -> Span needs { std.sys.Clock } {
     Span { tool: label(tool), cmd: label(cmd), start_ns: std.sys.Clock.now().to_i64(), out_bytes: 0 }
+}
+
+pub fn set_outcome(mut s: Span, outcome: Outcome) {
+    s.outcome = outcome_name(outcome)
 }
 
 pub fn add_out_bytes(mut s: Span, n: u64) {
@@ -184,15 +317,41 @@ pub fn finish(s: Span, exit_code: u8)
     finish_with_bytes(s, s.out_bytes, exit_code)
 }
 
+pub fn finish_with_outcome(s: Span, exit_code: u8, outcome: Outcome)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    finish_with_bytes_and_outcome(s, s.out_bytes, exit_code, outcome)
+}
+
 pub fn finish_with_bytes(s: Span, out_bytes: u64, exit_code: u8)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
 {
     let start = std.num.max(s.start_ns, 0).to_u64()
     let us = std.sys.Clock.now().saturating_sub(start) / 1000
-    record_call(s.tool, s.cmd, us, out_bytes, exit_code)
+    record_call_inner(s.tool, s.cmd, us, out_bytes, exit_code, s.outcome)
+}
+
+pub fn finish_with_bytes_and_outcome(s: Span, out_bytes: u64, exit_code: u8, outcome: Outcome)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    let start = std.num.max(s.start_ns, 0).to_u64()
+    let us = std.sys.Clock.now().saturating_sub(start) / 1000
+    record_call_inner(s.tool, s.cmd, us, out_bytes, exit_code, outcome_name(outcome))
 }
 
 pub fn record_call(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    record_call_inner(tool, cmd, us, out_bytes, exit_code, "")
+}
+
+pub fn record_call_with_outcome(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8, outcome: Outcome)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    record_call_inner(tool, cmd, us, out_bytes, exit_code, outcome_name(outcome))
+}
+
+priv fn record_call_inner(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8, outcome: str)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
 {
     if (std.sys.Env.var("BLOODTOOLS_TELEMETRY") ?? "") == "0" ||
@@ -209,29 +368,36 @@ pub fn record_call(tool: str, cmd: str, us: u64, out_bytes: u64, exit_code: u8)
         project: move project, us, rss_kb: peak_rss_kb(), out_bytes,
         est_tokens: out_bytes / 4 + if out_bytes % 4 == 0 { 0u64 } else { 1u64 },
         exit: exit_code, model: who.model.clone(), account: who.account.clone(), provider: who.provider.clone(),
+        session: who.session.clone(), worktree: who.worktree.clone(), outcome: outcome_label(outcome),
     })
     try { append_line(path, line)? }
     catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }
 }
 
-// Encodes one line that fits the cap. Valid labels always fit, even with every number
-// at its maximum. If a later field breaks that, shorten the project first and then drop
-// the least useful label. The numbers and the tool always stay, so no event gets lost.
+// Encodes one line that fits the cap. Valid typical records always fit. If combined
+// optional fields exceed 512 bytes, shorten the project first and then drop the least
+// critical optional labels in order so no event is ever lost or truncated mid-JSON.
 priv fn event_line(move event: TelemetryEvent) -> str {
     let line = std.json.encode(event)
-    for step in 0u64..5 {
+    for step in 0u64..8 {
         if line.len() < RECORD_CAP { break }
-        match step {
+        let changed = match step {
             0 => {
-                let keep = event.project.len().saturating_sub(line.len() + 1 - RECORD_CAP)
-                event.project = event.project[0..event.project.floor_char_boundary(keep)].clone()
+                if event.project.is_empty() { false } else {
+                    let keep = event.project.len().saturating_sub(line.len() + 1 - RECORD_CAP)
+                    event.project = event.project[0..event.project.floor_char_boundary(keep)].clone()
+                    true
+                }
             },
-            1 => event.cmd = "",
-            2 => event.provider = "",
-            3 => event.account = "",
-            _ => event.model = "",
+            1 => if event.worktree.is_empty() { false } else { event.worktree = ""; true },
+            2 => if event.session.is_empty() { false } else { event.session = ""; true },
+            3 => if event.outcome.is_empty() { false } else { event.outcome = ""; true },
+            4 => if event.cmd.is_empty() { false } else { event.cmd = ""; true },
+            5 => if event.provider.is_empty() { false } else { event.provider = ""; true },
+            6 => if event.account.is_empty() { false } else { event.account = ""; true },
+            _ => if event.model.is_empty() { false } else { event.model = ""; true },
         }
-        line = std.json.encode(event)
+        if changed { line = std.json.encode(event) }
     }
     line.push("\n")
     move line

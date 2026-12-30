@@ -1,5 +1,12 @@
 namespace btelemetry
 
+/// Inclusive frozen query window in Unix seconds.
+@derive(Copy, Eq)
+pub struct TimeWindow {
+    pub since_ts: i64,
+    pub until_ts: i64,
+}
+
 /// Seconds in a span such as `30m`, `2h`, `24h`, `7d` or `1w`. The unit is required,
 /// so a bare number can never mean the wrong one. Zero fails, as it selects nothing.
 pub fn parse_duration(text: str) -> i64 fails { std.Malformed } {
@@ -22,4 +29,48 @@ pub fn parse_duration(text: str) -> i64 fails { std.Malformed } {
     let seconds = count.saturating_mul(unit)
     if seconds == 0 || seconds > std.i64.MAX.to_u64() { fail std.Malformed { at: 0 } }
     seconds.to_i64()
+}
+
+/// Parses a relative span before `now_ts` (`30m`, `1h`, `24h`, `7d`, `2w`), an RFC3339
+/// UTC/offset timestamp (`2026-12-30T08:00:00Z`), a UTC date (`2026-12-30`), or
+/// nonnegative Unix seconds.
+pub fn parse_timestamp(text: str, now_ts: i64) -> i64 fails { std.Malformed } {
+    if text.is_empty() { fail std.Malformed { at: 0 } }
+    if (try parse_duration(text)) is .Ok(span) { return now_ts.saturating_sub(span) }
+    let secs: Option<u64> = try std.num.parse_u64(text)
+    if secs is .Some(ts) && ts <= std.i64.MAX.to_u64() { return ts.to_i64() }
+    if (try std.time.parse_rfc3339(text)) is .Ok(t) {
+        let q = t.ns / 1000000000
+        return if t.ns % 1000000000 < 0 { q - 1 } else { q }
+    }
+    if (try std.time.parse_date(text)) is .Ok(day) {
+        return std.time.days_from_civil(day) * 86400
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Parses an inclusive frozen `[since, until]` window relative to `now_ts`.
+/// Empty `since` starts at `std.i64.MIN`; empty `until` ends at `now_ts`.
+/// Fails with `std.Malformed` if either bound is invalid or `since_ts > until_ts`.
+pub fn parse_window(since: str, until: str, now_ts: i64) -> TimeWindow fails { std.Malformed } {
+    let from = if since.is_empty() { std.i64.MIN } else { parse_timestamp(since, now_ts)? }
+    let to = if until.is_empty() { now_ts } else { parse_timestamp(until, now_ts)? }
+    if from > to { fail std.Malformed { at: 0 } }
+    TimeWindow { since_ts: from, until_ts: to }
+}
+
+priv fn utc_day_number(ts: i64) -> i64 {
+    let q = ts / 86400
+    let r = ts % 86400
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Formats Unix seconds as a UTC `YYYY-MM-DD` date string.
+pub fn utc_day_string(ts: i64) -> str {
+    day_number_string(utc_day_number(ts))
+}
+
+priv fn day_number_string(day_num: i64) -> str {
+    if day_num < std.time.CIVIL_MIN_DAY || day_num > std.time.CIVIL_MAX_DAY { return "unknown" }
+    std.time.format_date(std.time.civil_from_days(day_num))
 }

@@ -35,14 +35,68 @@ test "old and new records share one log" {
 }
 
 test "attribution labels" {
-    for good in ["gpt-6.3-astra", "claude-opus-5-6", "work", "a", "0", "max_20x", "o3", "gemini-4-neon",
-        "claude-sonnet-4-5-20250929", "abcdefghijklmnopqrstuvwxyz.-_123"] {
+    for good in [
+        "claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-haiku-5-5",
+        "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+        "gemini-4-neon", "gemini-4-neon-high", "gemini-4-carbon", "muse-ember-1.1",
+        "claude-personal", "claude-batchcortex", "claude-stupidhuman",
+        "codex-200", "codex-100", "antigravity", "claude", "codex", "muse",
+        "work", "a", "0", "max_20x", "o3", "claude-sonnet-4-5-20250929",
+        "abcdefghijklmnopqrstuvwxyz.-_123",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
         assert attribution_label(good) == good
     }
-    for bad in ["", "GPT-6", "a b", " a", "a\n", "a\tb", "me@example.com", "/etc/passwd", "a/b", "a=b", "å", "a\"b", "a\\b", "a:b",
-        "abcdefghijklmnopqrstuvwxyz1234567", "sk-ant-abc", "ghp_abc", "github_pat_x", "xoxb-1-2", "glpat-x", "AKIAIOSFODNN7EXAMPLE",
-        "akiaiosfodnn7example", "d41d8cd98f00b204e9800998ecf8427e", "key-0a1b2c3d4e5f6a7b8c9d"] {
+    for (raw, want) in [
+        ("GPT-6", "gpt-6"),
+        ("GPT-6.3-Astra", "gpt-6.3-astra"),
+        ("Claude-Opus-5-6", "claude-opus-5-6"),
+        ("claude-opus-5-6[1m]", "claude-opus-5-6"),
+        ("claude-sonnet-5-6[1m]", "claude-sonnet-5-6"),
+        ("Claude-Opus-5-6[1M]", "claude-opus-5-6"),
+        ("gemini-4-neon[high]", "gemini-4-neon"),
+        ("Gemini-4-Neon[High]", "gemini-4-neon"),
+        ("Muse-Ember-1.1[xhigh]", "muse-ember-1.1"),
+        ("Antigravity", "antigravity"),
+    ] {
+        assert attribution_label(raw) == want
+    }
+    for bad in [
+        "", "a b", " a", "a ", "a\n", "a\tb", "me@example.com", "/etc/passwd", "a/b",
+        "anthropic/claude-opus-5-6", "a=b", "å", "a\"b", "a\\b", "a:b", ".", "..", ".env", "a..b", "-x", "--flag", "_lead",
+        "abcdefghijklmnopqrstuvwxyz1234567",
+        "a-model-name-that-is-clearly-longer-than-48-bytes",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "sk-ant-abc", "SK-ANT-ABC", "sk-proj-123[1m]", "sk_live_abc", "pk_live_abc", "rk_live_abc",
+        "ghp_abc", "GHP_abc", "my-ghp_token", "github_pat_x", "xoxb-1-2", "XOXB-1-2", "glpat-x", "npm_abc", "hf_abc",
+        "AKIAIOSFODNN7EXAMPLE", "akiaiosfodnn7example",
+        "d41d8cd98f00b204e9800998ecf8427e", "key-0a1b2c3d4e5f6a7b8c9d",
+        "claude-opus-5-6[]", "[1m]", "claude-opus-5-6[1m][high]", "claude-opus-5-6[1m]x",
+        "claude-opus-5-6[a/b]", "claude-opus-5-6[a b]", "claude-opus-5-6[waytoolongtag]",
+    ] {
         assert attribution_label(bad).is_empty()
+    }
+    for (raw, want) in [
+        ("t3-9a374f44", "t3-9a374f44"), ("T3-9A374F44", "t3-9a374f44"), ("gauntlet-r1", "gauntlet-r1"),
+        ("01234567-89ab-4cde-8f01-23456789abcd", "01234567-89ab-4cde-8f01-23456789abcd"),
+        ("wt-wave1-030", "wt-wave1-030"),
+    ] {
+        assert session_label(raw) == want && worktree_label(raw) == want
+    }
+    for bad in [
+        "/var/tmp/worktree", "./wt", "../wt", "dir/sub", "wt[1m]", "sk-123", "me@example.com", "a b",
+        "a-worktree-slug-that-is-clearly-longer-than-48-bytes",
+    ] {
+        assert session_label(bad).is_empty() && worktree_label(bad).is_empty()
+    }
+    for (raw, want) in [
+        ("ok", "ok"), ("OK", "ok"), ("error", "error"), ("expected_red", "expected_red"),
+        ("EXPECTED_RED", "expected_red"), ("refused", "refused"), ("timeout", "timeout"), ("fallback", "fallback"),
+    ] {
+        assert outcome_label(raw) == want && parse_outcome(raw).is_some()
+    }
+    for bad in ["", "unknown", "crash", "/etc/passwd", "ok ", "expected-red"] {
+        assert outcome_label(bad).is_empty() && parse_outcome(bad).is_none()
     }
     // The command and tool contract still refuses a dot.
     assert label("gpt-6.3-astra").is_empty()
@@ -56,19 +110,24 @@ test "environment attribution reaches the log and bad values do not cost the eve
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
             finish(begin("bgit", "log"), 0)
-            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_MODEL", "gpt-6.3-astra")
-            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_ACCOUNT", "work")
-            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_PROVIDER", "codex")
-            finish_with_bytes(begin("bgit", "log"), 9, 1)
-            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_MODEL", "a-model-name-that-is-far-longer-than-32-bytes")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_MODEL", "Claude-Opus-5-6[1m]")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_ACCOUNT", "claude-batchcortex")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_PROVIDER", "Claude")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_SESSION", "T3-9A374F44")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_WORKTREE", "wt-wave1")
+            finish_with_bytes_and_outcome(begin("bgit", "log"), 9, 1, .ExpectedRed)
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_MODEL", "a-model-name-that-is-far-longer-than-48-bytes-limit")
             std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_ACCOUNT", "me@example.com")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_SESSION", "sk-secret-token")
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_WORKTREE", "/tmp/raw/path")
             record_call("bgit", "log", 5, 0, 0)
         }
         let lines = std.sys.Fs.read_text(path)?.trim().lines()
         assert lines.len() == 3
         assert !lines[0].contains("model") && !lines[0].contains("account") && !lines[0].contains("provider")
-        assert lines[1].ends_with(r#","exit":1,"model":"gpt-6.3-astra","account":"work","provider":"codex"}"#)
-        assert lines[2].ends_with(r#","exit":0,"provider":"codex"}"#)
+        assert !lines[0].contains("session") && !lines[0].contains("worktree") && !lines[0].contains("outcome")
+        assert lines[1].ends_with(r#","exit":1,"model":"claude-opus-5-6","account":"claude-batchcortex","provider":"claude","session":"t3-9a374f44","worktree":"wt-wave1","outcome":"expected_red"}"#)
+        assert lines[2].ends_with(r#","exit":0,"provider":"claude"}"#)
         assert load_stats(path, 0, "", "", std.i64.MAX).total_calls == 3
     }
 }
@@ -109,6 +168,18 @@ test "every record fits 512 bytes and none is lost" {
         assert kept.tool == long && kept.us == std.u64.MAX && kept.project.is_empty() && kept.cmd.is_empty()
         assert (kept.model == long) == (field < 3) && (kept.account == long) == (field < 2)
     }
+
+    let max48 = std.text.join(["m" for _ in 0u64..48], "")
+    let full = TelemetryEvent {
+        ts: std.i64.MAX, tool: long.clone(), cmd: long.clone(), project: "$long$long", us: std.u64.MAX,
+        rss_kb: std.u64.MAX, out_bytes: std.u64.MAX, est_tokens: std.u64.MAX, exit: 255,
+        model: max48.clone(), account: max48.clone(), provider: max48.clone(),
+        session: max48.clone(), worktree: max48.clone(), outcome: "expected_red",
+    }
+    let capped = event_line(move full)
+    assert capped.len() <= 512 && capped.ends_with("}\n")
+    let decoded = std.json.decode<TelemetryEvent>(capped)?
+    assert decoded.tool == long && decoded.model == max48 && decoded.us == std.u64.MAX
 }
 
 test "duration units" {
@@ -348,7 +419,7 @@ test "scratch projects" {
     }
 }
 
-// The rules of version 0.1.0 on a full decode, without any fast path.
+// The rules of version 0.3.0 on a full decode, without any fast path.
 priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
     if raw.len() == 0 || raw.len() >= 512 { return .None }
     let e = std.json.decode<TelemetryEvent>(std.text.from_utf8_slice(raw) ?? return .None) ?? return .None
@@ -358,6 +429,9 @@ priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
     e.model = attribution_label(e.model)
     e.account = attribution_label(e.account)
     e.provider = attribution_label(e.provider)
+    e.session = session_label(e.session)
+    e.worktree = worktree_label(e.worktree)
+    e.outcome = outcome_label(e.outcome)
     .Some(move e)
 }
 
@@ -367,6 +441,8 @@ priv fn owned(r: Row) -> TelemetryEvent {
         tool: std.text.from_utf8_slice(r.tool) ?? "?", cmd: std.text.from_utf8_slice(r.cmd) ?? "?",
         project: std.text.from_utf8_slice(r.project) ?? "?", model: std.text.from_utf8_slice(r.model) ?? "?",
         account: std.text.from_utf8_slice(r.account) ?? "?", provider: std.text.from_utf8_slice(r.provider) ?? "?",
+        session: std.text.from_utf8_slice(r.session) ?? "?", worktree: std.text.from_utf8_slice(r.worktree) ?? "?",
+        outcome: std.text.from_utf8_slice(r.outcome) ?? "?",
     }
 }
 
@@ -375,11 +451,23 @@ priv fn fast_row(raw: [u8]) -> Option<TelemetryEvent> {
     .Some(owned(read_row(raw, mut plain) ?? return .None))
 }
 
-// The general path alone, which `scan_row` skips for lines in our own layout.
+// The general path alone, which `read_row` skips for lines in our own layout.
 priv fn general_row(raw: [u8]) -> Option<TelemetryEvent> {
+    if raw.len() == 0 || raw.len() >= RECORD_CAP { return .None }
     let plain = ""
-    let line = line_bytes(raw, mut plain) ?? return .None
-    .Some(owned(cursor_row(line) ?? return .None))
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len() {
+        let text = std.text.from_utf8_slice(raw) ?? return .None
+        let e = std.json.decode<TelemetryEvent>(text) ?? return .None
+        e.model = attribution_label(e.model)
+        e.account = attribution_label(e.account)
+        e.provider = attribution_label(e.provider)
+        e.session = session_label(e.session)
+        e.worktree = worktree_label(e.worktree)
+        e.outcome = outcome_label(e.outcome)
+        plain = std.json.encode(e)
+        return .Some(owned(cursor_row(plain) ?? return .None))
+    }
+    .Some(owned(cursor_row_normalized(raw, mut plain) ?? return .None))
 }
 
 priv fn shown(e: Option<TelemetryEvent>) -> str {
@@ -398,6 +486,10 @@ test "our own layout takes the one-pass reader" {
     assert own_row(std.json.encode(e)) is .Some(_)
     e.model = "gpt-6.3-astra"
     e.account = "work"
+    assert own_row(std.json.encode(e)) is .Some(_)
+    e.session = "t3-9a374f44"
+    e.worktree = "wt-wave1"
+    e.outcome = "fallback"
     assert own_row(std.json.encode(e)) is .Some(_)
 }
 
@@ -423,8 +515,10 @@ test "escaped duplicate keys and wrong types count as malformed" {
 test "the fast scan accepts exactly what a full decode accepts" {
     let base = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":4,"exit":0"#
     assert fast_row("$base}") is .Some(_)
-    for tail in ["}", " } ", "}\r", "} x", "}{}", ",}", "", "]", ",\"exit\":0}", ",\"model\":\"a.b\"}", ",\"model\":\"A\"}", ",\"model\":null}",
-        ",\"model\":5}", ",\"model\":\"a\",\"model\":\"a\"}", ",\"extra\":[1,{\"ts\":9}]}", ",\"extra\":[1,}", ",\"x\":1,\"x\":2}",
+    for tail in ["}", " } ", "}\r", "} x", "}{}", ",}", "", "]", ",\"exit\":0}", ",\"model\":\"a.b\"}", ",\"model\":\"A\"}", ",\"model\":\"Claude-Opus-5-6[1m]\"}",
+        ",\"model\":null}", ",\"model\":5}", ",\"model\":\"a\",\"model\":\"a\"}", ",\"session\":\"T3-9A374F44\"}", ",\"session\":\"/bad/path\"}",
+        ",\"worktree\":\"wt-1\"}", ",\"worktree\":\"../escape\"}", ",\"outcome\":\"expected_red\"}", ",\"outcome\":\"EXPECTED_RED\"}", ",\"outcome\":\"bogus\"}",
+        ",\"extra\":[1,{\"ts\":9}]}", ",\"extra\":[1,}", ",\"x\":1,\"x\":2}",
         r#","mod\u0065l":"a"}"#, r#","model":"\u0061"}"#, r#","model":"a\\"}"#, r#","extra":"\n"}"#, r#","account":"w","provider":"p"}"#] {
         assert same_row("$base$tail")
     }
@@ -472,5 +566,196 @@ test "selection agrees with a full sort" (seed: u64) {
                 }
             }
         }
+    }
+}
+
+test "parse_timestamp, parse_window and utc_day_string" {
+    let now = 1798624800i64 // 2026-12-30T10:00:00Z
+    assert parse_timestamp("1h", now)? == now - 3600
+    assert parse_timestamp("24h", now)? == now - 86400
+    assert parse_timestamp("7d", now)? == now - 604800
+    assert parse_timestamp("2026-12-30T10:00:00Z", now)? == now
+    assert parse_timestamp("2026-12-30T11:00:00+01:00", now)? == now
+    assert parse_timestamp("2026-12-30", now)? == 1798588800
+    assert parse_timestamp("1798624800", now)? == now
+    assert utc_day_string(now) == "2026-12-30"
+    assert utc_day_string(0) == "1970-01-01"
+    assert utc_day_string(-1) == "1969-12-31"
+    let w = parse_window("24h", "2026-12-30T10:00:00Z", now)?
+    assert w == TimeWindow { since_ts: now - 86400, until_ts: now }
+    let open = parse_window("", "", now)?
+    assert open == TimeWindow { since_ts: std.i64.MIN, until_ts: now }
+    for bad in ["", "yesterday", "1.5h", "0h", "2026-13-01", "not-a-date"] {
+        assert (try parse_timestamp(bad, now)).is_err()
+    }
+    assert (try parse_window("1h", "2h", now)).is_err()
+    assert (try parse_window("2026-12-31T00:00:00Z", "2026-12-30T00:00:00Z", now)).is_err()
+}
+
+priv fn sum_attr(rows: Vec<AttributionStats>) -> u64 {
+    let total = 0u64
+    for r in rows { total += r.calls }
+    total
+}
+
+priv fn sum_tools(rows: Vec<ToolStats>) -> u64 {
+    let total = 0u64
+    for r in rows { total += r.calls }
+    total
+}
+
+priv fn sum_days(rows: Vec<DayStats>) -> u64 {
+    let total = 0u64
+    for r in rows { total += r.calls }
+    total
+}
+
+priv fn sum_outcomes(rows: Vec<OutcomeStats>) -> u64 {
+    let total = 0u64
+    for r in rows { total += r.calls }
+    total
+}
+
+test "frozen window reconciliation, new groupings, filters and legacy compat" {
+    provide { std.sys.MemFs } {
+        let day1 = parse_timestamp("2026-12-28T12:00:00Z", 0)?
+        let day2 = parse_timestamp("2026-12-29T12:00:00Z", 0)?
+        let day3 = parse_timestamp("2026-12-30T12:00:00Z", 0)?
+        let before = parse_timestamp("2026-12-27T23:59:59Z", 0)?
+        let after = parse_timestamp("2026-12-30T12:00:01Z", 0)?
+        let log = ""
+        // Out-of-window earlier line (v0.1.0 shape)
+        log.push(r#"{"ts":1798415999,"tool":"bgit","cmd":"status","project":"demo","us":50,"rss_kb":2048,"out_bytes":8,"est_tokens":2,"exit":0}"#)
+        log.push("\n")
+        // Legacy v0.6.7 (v0.1.0) line inside window (missing model/account/provider/session/worktree/outcome)
+        log.push("{\"ts\":$day1,\"tool\":\"bgit\",\"cmd\":\"log\",\"project\":\"demo\",\"us\":100,\"rss_kb\":2048,\"out_bytes\":16,\"est_tokens\":4,\"exit\":0}\n")
+        // Legacy v0.6.8 (v0.2.0) line inside window (missing session/worktree/outcome)
+        log.push("{\"ts\":$day1,\"tool\":\"bcode\",\"cmd\":\"read\",\"project\":\"demo\",\"us\":200,\"rss_kb\":2048,\"out_bytes\":32,\"est_tokens\":8,\"exit\":1,\"model\":\"gpt-6.3-astra\",\"account\":\"codex-200\",\"provider\":\"codex\"}\n")
+        // New v0.3.0 lines with session, worktree, and bounded outcomes across days & providers
+        let e1 = event("btest", "pytest", day2)
+        e1.exit = 1
+        e1.model = "claude-opus-5-6"
+        e1.account = "claude-personal"
+        e1.provider = "claude"
+        e1.session = "t3-9a374f44"
+        e1.worktree = "wt-alpha"
+        e1.outcome = "expected_red"
+        put(mut log, e1)
+
+        let e2 = event("bguard", "hook", day2 + 60)
+        e2.exit = 2
+        e2.model = "gemini-4-neon"
+        e2.account = "antigravity"
+        e2.provider = "antigravity"
+        e2.session = "gauntlet-r1"
+        e2.worktree = "wt-beta"
+        e2.outcome = "refused"
+        put(mut log, e2)
+
+        let e3 = event("bssh", "exec", day3 - 60)
+        e3.exit = 124
+        e3.model = "muse-ember-1.1"
+        e3.account = "muse"
+        e3.provider = "muse"
+        e3.session = "gauntlet-r1"
+        e3.worktree = "wt-beta"
+        e3.outcome = "timeout"
+        put(mut log, e3)
+
+        let e4 = event("bshim", "git-fallback:status", day3)
+        e4.exit = 0
+        e4.model = "claude-opus-5-6"
+        e4.account = "claude-personal"
+        e4.provider = "claude"
+        e4.session = "t3-9a374f44"
+        e4.worktree = "wt-alpha"
+        e4.outcome = "fallback"
+        put(mut log, e4)
+
+        assert before < day1 && after > day3
+        std.sys.write_text("log", log)?
+
+        let w = parse_window("2026-12-28T00:00:00Z", "2026-12-30T12:00:00Z", after)?
+        let q = StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts) }
+        let s = query_stats("log", q, after)
+        assert s.malformed_lines == 0 && s.total_calls == 6 && s.total_errors == 4
+        assert s.window_since_ts == .Some(w.since_ts) && s.window_until_ts == w.until_ts
+        // Exact reconciliation across EVERY grouping on one frozen window!
+        assert sum_tools(s.by_tool) == s.total_calls
+        assert sum_tools(s.by_project) == s.total_calls
+        assert sum_attr(s.by_model) == s.total_calls
+        assert sum_attr(s.by_account) == s.total_calls
+        assert sum_attr(s.by_provider) == s.total_calls
+        assert sum_attr(s.by_session) == s.total_calls
+        assert sum_days(s.by_day) == s.total_calls
+        assert sum_outcomes(s.by_outcome) == s.total_calls
+
+        // Chronological UTC days
+        assert [d.day.clone() for d in s.by_day] == ["2026-12-28", "2026-12-29", "2026-12-30"]
+        assert [d.calls for d in s.by_day] == [2u64, 2, 2]
+        // top_n on by_day keeps the N most recent days in chronological order
+        let recent = query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), top_n: 2 }, after)
+        assert [d.day.clone() for d in recent.by_day] == ["2026-12-29", "2026-12-30"]
+        assert recent.total_calls == 6
+
+        // Provider and session groupings
+        assert s.by_provider.len() == 5 // claude(2), "", antigravity, codex, muse
+        assert s.by_provider[0].name == "claude" && s.by_provider[0].calls == 2
+        assert s.by_provider[0].shim_blood_calls == 1 && s.by_provider[0].shim_fallbacks == 1 && s.by_provider[0].shim_hit_rate_pct == .Some(50.0)
+        assert s.by_session.len() == 3 // "", gauntlet-r1(2), t3-9a374f44(2)
+
+        // Filter checks: session, worktree, kind, outcome
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), session: "t3-9a374f44" }, after).total_calls == 2
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), worktree: "wt-beta" }, after).total_calls == 2
+        let tools_only = query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), kind: "tool" }, after)
+        assert tools_only.total_calls == 5 && tools_only.by_provider[0].shim_hit_rate_pct.is_none()
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), kind: "shim" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), kind: "fallback" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), kind: "unknown" }, after).total_calls == 0
+        assert parse_kind("tool") == .Some(.Tool) && parse_kind("SHIM") == .Some(.Shim) && parse_kind("fallback") == .Some(.Fallback) && parse_kind("bad").is_none()
+        assert kind_name(.Tool) == "tool" && kind_name(.Shim) == "shim" && kind_name(.Fallback) == "fallback"
+
+        // Outcome filter distinguishes expected_red, refused, timeout, fallback, ok, and true error
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), outcome: "ok" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), outcome: "error" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), outcome: "expected_red" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), outcome: "refused" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), outcome: "timeout" }, after).total_calls == 1
+        assert query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts), outcome: "fallback" }, after).total_calls == 1
+
+        // Frozen window guarantee: appending new events after `until_ts` leaves every count identical
+        let late = event("bgit", "commit", after)
+        late.model = "claude-sonnet-5-6"
+        late.provider = "claude"
+        late.session = "t3-new"
+        put(mut log, late)
+        std.sys.write_text("log", log)?
+        let s2 = query_stats("log", StatsQuery { since_ts: .Some(w.since_ts), until_ts: .Some(w.until_ts) }, after + 60)
+        assert s2.total_calls == s.total_calls && sum_attr(s2.by_model) == s.total_calls
+        assert sum_attr(s2.by_account) == s.total_calls && sum_attr(s2.by_provider) == s.total_calls
+        assert sum_attr(s2.by_session) == s.total_calls && sum_days(s2.by_day) == s.total_calls
+    }
+}
+
+test "concurrent fallback probe matching respects session" {
+    provide { std.sys.MemFs } {
+        let attempt = event("bgit", "status", 50)
+        attempt.model = "claude-opus-5-6"
+        attempt.account = "claude-personal"
+        attempt.provider = "claude"
+        attempt.session = "t3-sess-a"
+        let fallback = event("bshim", "git-fallback:status", 50)
+        fallback.model = "claude-opus-5-6"
+        fallback.account = "claude-personal"
+        fallback.provider = "claude"
+        fallback.session = "t3-sess-b"
+        let log = ""
+        put(mut log, attempt)
+        put(mut log, fallback)
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 100)
+        assert s.total_calls == 2 && s.by_session.len() == 2
+        assert s.by_session[0].shim_blood_calls == 1 && s.by_session[0].shim_hit_rate_pct == .Some(100.0)
+        assert s.by_session[1].shim_fallbacks == 1 && s.by_session[1].shim_hit_rate_pct == .Some(0.0)
     }
 }

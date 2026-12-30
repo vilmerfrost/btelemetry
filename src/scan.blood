@@ -1,9 +1,11 @@
 namespace btelemetry
 
-// One validated log line. The labels borrow the line, so a skipped row costs no allocation.
+// One validated log line. The labels borrow the line or scratch buffer, so ordinary
+// rows cost no allocation.
 priv struct Row {
     ts: i64, us: u64, rss_kb: u64, out_bytes: u64, est_tokens: u64, exit: u8,
     tool: [u8], cmd: [u8], project: [u8], model: [u8], account: [u8], provider: [u8],
+    session: [u8], worktree: [u8], outcome: [u8],
 }
 
 priv const FALLBACK: str = "-fallback"
@@ -26,16 +28,22 @@ priv fn is_project(raw: [u8]) -> bool {
 
 // Borrow ordinary lines directly. Escaped keys must pass a full decode before
 // the cursor can dispatch on key length. Never retry a failed decode as raw text.
-priv fn line_bytes(raw: [u8], mut plain: str) -> [u8] from { raw, plain } fails { std.Malformed, std.json.Bad } {
-    if raw.len() >= RECORD_CAP { fail std.Malformed { at: 0 } }
-    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() { return raw }
-    let text = std.text.from_utf8_slice(raw)?
-    plain = std.json.encode(std.json.decode<TelemetryEvent>(text)?)
-    plain
-}
-
 priv fn read_row(raw: [u8], mut plain: str) -> Row from { raw, plain } fails { std.Malformed, std.json.Bad } {
-    scan_row(line_bytes(raw, mut plain)?)?
+    if raw.len() == 0 || raw.len() >= RECORD_CAP { fail std.Malformed { at: 0 } }
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len() {
+        let text = std.text.from_utf8_slice(raw)?
+        let e = std.json.decode<TelemetryEvent>(text)?
+        e.model = attribution_label(e.model)
+        e.account = attribution_label(e.account)
+        e.provider = attribution_label(e.provider)
+        e.session = session_label(e.session)
+        e.worktree = worktree_label(e.worktree)
+        e.outcome = outcome_label(e.outcome)
+        plain = std.json.encode(e)
+        return scan_row(plain)?
+    }
+    if own_row(raw) is .Some(row) { return row }
+    cursor_row_normalized(raw, mut plain)?
 }
 
 // The string value that ends at `end`, as a slice of the line and not of the cursor.
@@ -100,22 +108,37 @@ priv fn own_row(raw: [u8]) -> Option<Row> from { raw } {
     let model = raw[0..0]
     let account = raw[0..0]
     let provider = raw[0..0]
+    let session = raw[0..0]
+    let worktree = raw[0..0]
+    let outcome = raw[0..0]
     if skip_text(raw, mut at, ",\"model\":\"") {
         model = quoted(raw, mut at)
-        if !is_attribution(model) || !skip_text(raw, mut at, "\"") { return .None }
+        if !is_stored_attribution(model) || !skip_text(raw, mut at, "\"") { return .None }
     }
     if skip_text(raw, mut at, ",\"account\":\"") {
         account = quoted(raw, mut at)
-        if !is_attribution(account) || !skip_text(raw, mut at, "\"") { return .None }
+        if !is_stored_attribution(account) || !skip_text(raw, mut at, "\"") { return .None }
     }
     if skip_text(raw, mut at, ",\"provider\":\"") {
         provider = quoted(raw, mut at)
-        if !is_attribution(provider) || !skip_text(raw, mut at, "\"") { return .None }
+        if !is_stored_attribution(provider) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    if skip_text(raw, mut at, ",\"session\":\"") {
+        session = quoted(raw, mut at)
+        if !is_stored_attribution(session) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    if skip_text(raw, mut at, ",\"worktree\":\"") {
+        worktree = quoted(raw, mut at)
+        if !is_stored_attribution(worktree) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    if skip_text(raw, mut at, ",\"outcome\":\"") {
+        outcome = quoted(raw, mut at)
+        if !is_outcome(outcome) || !skip_text(raw, mut at, "\"") { return .None }
     }
     if at + 1 != raw.len() || raw[at] != '}' || !is_named(tool, cmd, project) { return .None }
     .Some(Row {
         ts: ts.to_i64(), us, rss_kb, out_bytes, est_tokens, exit: exit.to_u8(),
-        tool, cmd, project, model, account, provider,
+        tool, cmd, project, model, account, provider, session, worktree, outcome,
     })
 }
 
@@ -130,13 +153,14 @@ priv fn scan_row(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malfor
     cursor_row(raw)?
 }
 
-// Accepts exactly the lines that `std.json.decode<TelemetryEvent>` and the label rules
-// accept. It reads the whole line, so the malformed count covers skipped rows too.
-priv fn cursor_row(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malformed } {
+// Parses every field and validates required keys and types without mutating optional
+// fields yet, so normalization can borrow `plain` when uppercase or `[tag]` appears.
+priv fn cursor_row_raw(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malformed } {
     let none = raw[0..0]
     let row = Row {
         ts: 0, us: 0, rss_kb: 0, out_bytes: 0, est_tokens: 0, exit: 0,
         tool: none, cmd: none, project: none, model: none, account: none, provider: none,
+        session: none, worktree: none, outcome: none,
     }
     let seen = 0u32
     let c = std.json.Cursor.new(raw)
@@ -161,15 +185,84 @@ priv fn cursor_row(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malf
             5 if f.key_eq("model") => { row.model = text_of(raw, f.value, end)?; 512 },
             7 if f.key_eq("account") => { row.account = text_of(raw, f.value, end)?; 1024 },
             8 if f.key_eq("provider") => { row.provider = text_of(raw, f.value, end)?; 2048 },
+            7 if f.key_eq("session") => { row.session = text_of(raw, f.value, end)?; 4096 },
+            8 if f.key_eq("worktree") => { row.worktree = text_of(raw, f.value, end)?; 8192 },
+            7 if f.key_eq("outcome") => { row.outcome = text_of(raw, f.value, end)?; 16384 },
             _ => 0,
         }
         if seen & bit != 0 { fail std.Malformed { at: 0 } }
         seen = seen | bit
     }
     if !c.at_end() || seen & 511 != 511 || !is_named(row.tool, row.cmd, row.project) { fail std.Malformed { at: 0 } }
-    // Attribution is optional. Forget a bad value and keep the event.
-    if !is_attribution(row.model) { row.model = none }
-    if !is_attribution(row.account) { row.account = none }
-    if !is_attribution(row.provider) { row.provider = none }
+    row
+}
+
+// Strict cursor path for lines whose optional fields are already normalized.
+priv fn cursor_row(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.Malformed } {
+    let row = cursor_row_raw(raw)?
+    let none = raw[0..0]
+    if !is_stored_attribution(row.model) { row.model = none }
+    if !is_stored_attribution(row.account) { row.account = none }
+    if !is_stored_attribution(row.provider) { row.provider = none }
+    if !is_stored_attribution(row.session) { row.session = none }
+    if !is_stored_attribution(row.worktree) { row.worktree = none }
+    if !is_outcome(row.outcome) { row.outcome = none }
+    row
+}
+
+priv fn push_norm(mut plain: str, norm: str) -> (u64, u64) {
+    let start = plain.len()
+    plain.push(norm)
+    (start, plain.len())
+}
+
+// Accepts exactly the lines that `std.json.decode<TelemetryEvent>` and the label rules
+// accept, normalizing uppercase or `[tag]` optional fields into `plain` only when needed.
+priv fn cursor_row_normalized(raw: [u8], mut plain: str) -> Row from { raw, plain } fails { std.json.Bad, std.Malformed } {
+    let row = cursor_row_raw(raw)?
+    let none = raw[0..0]
+    let m_span = (0u64, 0u64)
+    let a_span = (0u64, 0u64)
+    let p_span = (0u64, 0u64)
+    let s_span = (0u64, 0u64)
+    let w_span = (0u64, 0u64)
+    let o_span = (0u64, 0u64)
+    let m_norm = false
+    let a_norm = false
+    let p_norm = false
+    let s_norm = false
+    let w_norm = false
+    let o_norm = false
+    if row.model.len() > 0 && !is_stored_attribution(row.model) {
+        let v = normalize_attribution(row.model, true)
+        if v.is_empty() { row.model = none } else { m_span = push_norm(mut plain, v); m_norm = true }
+    }
+    if row.account.len() > 0 && !is_stored_attribution(row.account) {
+        let v = normalize_attribution(row.account, true)
+        if v.is_empty() { row.account = none } else { a_span = push_norm(mut plain, v); a_norm = true }
+    }
+    if row.provider.len() > 0 && !is_stored_attribution(row.provider) {
+        let v = normalize_attribution(row.provider, true)
+        if v.is_empty() { row.provider = none } else { p_span = push_norm(mut plain, v); p_norm = true }
+    }
+    if row.session.len() > 0 && !is_stored_attribution(row.session) {
+        let v = normalize_attribution(row.session, false)
+        if v.is_empty() { row.session = none } else { s_span = push_norm(mut plain, v); s_norm = true }
+    }
+    if row.worktree.len() > 0 && !is_stored_attribution(row.worktree) {
+        let v = normalize_attribution(row.worktree, false)
+        if v.is_empty() { row.worktree = none } else { w_span = push_norm(mut plain, v); w_norm = true }
+    }
+    if row.outcome.len() > 0 && !is_outcome(row.outcome) {
+        let v = outcome_label(std.text.from_utf8_slice(row.outcome) ?? "")
+        if v.is_empty() { row.outcome = none } else { o_span = push_norm(mut plain, v); o_norm = true }
+    }
+    let buf: [u8] = plain
+    if m_norm { row.model = buf[m_span.0..m_span.1] }
+    if a_norm { row.account = buf[a_span.0..a_span.1] }
+    if p_norm { row.provider = buf[p_span.0..p_span.1] }
+    if s_norm { row.session = buf[s_span.0..s_span.1] }
+    if w_norm { row.worktree = buf[w_span.0..w_span.1] }
+    if o_norm { row.outcome = buf[o_span.0..o_span.1] }
     row
 }

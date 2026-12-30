@@ -8,10 +8,11 @@ symbols with `blood show` and check `blood map --hotspots`.
   supply their own host, libc and `btelemetry.TelemetrySys`.
 - Keep the package grants at Clock, Env and Fs. Limit C11 to the small
   getrusage adapter. No external dependencies or background workers.
-- Preserve the nine JSON keys, the three optional attribution keys, byte limits,
-  opt-outs, link checks, private permissions, one write per record and one
-  backup. Never capture argv. Lines from 0.1.0 must stay readable, and a record
-  without attribution must keep the 0.1.0 bytes.
+- Preserve the nine JSON keys, the optional attribution/scope/outcome keys
+  (`model`, `account`, `provider`, `session`, `worktree`, `outcome`), byte
+  limits (`<= 512`), opt-outs, link checks, private permissions, one write per
+  record and one backup. Never capture argv. Lines from 0.1.0 and 0.2.0 must
+  stay readable, and a record without optional fields must keep the 0.1.0 bytes.
 - `begin` needs only Clock. Read the environment when recording.
 - `own_row` is a fast path. It may refuse a valid line, but must never accept
   one that `cursor_row` refuses. Keep the comparison with a full decode.
