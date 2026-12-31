@@ -80,6 +80,14 @@ btelemetry.finish(span, 0)
 - `cache_state` is `cold` for a measured miss and `warm` for a hit. Leave
   it unset when cache state is unknown. The key is then absent. A cache
   miss and a lookup with outcome `expected_miss` are independent.
+- `selftest` is written as `"selftest":true` when a call is marked with
+  `with_selftest(mut span, true)`, when `BLOODTOOLS_SELFTEST=1` or
+  `BTEST_SELFTEST=1` is set, when the command is a torture, mutation, parity
+  or selftest runner (`torture-check`, `torture`, `mutate-check`, `selftest`,
+  `selftests`, `verify-parity`), or when the working directory sits inside a
+  synthetic torture/QA fixture directory (such as `/tmp/btest-torture-*`,
+  `/tmp/bbrain-qa*`, or `/tmp/bsynth-*` fixtures). Normal production runs omit
+  the key.
 
 ## Attribute calls
 
@@ -139,7 +147,7 @@ sensitive information. Disable recording in such folders.
 - Each event uses one `O_APPEND` write of at most 512 bytes including LF. As a
   safeguard, a longer record first shortens the project, then drops worktree,
   session, handle kind, command, provider, account, parent tool and model in
-  order. The trace ID, cache state and outcome stay intact. The writer
+  order. The trace ID, cache state, outcome and selftest flag stay intact. The writer
   opens with `O_NOFOLLOW`, checks for a single-link regular file and enforces
   mode `0600`. It silently skips errors and never retries a short write.
 - Before a record would exceed 10 MiB, the writer renames the current file
@@ -182,6 +190,8 @@ would exclude the record.
 | `sla_threshold_ms` | Strict upper bound in whole milliseconds, default 1000. Changes the cold counts without filtering calls. |
 | `errors_only` | Nonzero exits except explicit `expected_miss` |
 | `exclude_tmp` | `--exclude-tmp` skips names starting with `tmp`, `.tmp`, `bmerge-testcopy-` or `amem-summary-`, and names containing `.blood-tmp-`. Other dot directories such as `.demo` stay visible. |
+| `include_selftest` | `--include-selftest` includes selftest, torture, mutation and synthetic fixture events that are excluded from production summaries by default. |
+| `only_selftest` | `--only-selftest` selects only selftest, torture, mutation and synthetic fixture events (overrides `include_selftest`). |
 | `top_n` | The busiest rows of each breakdown (`by_day` keeps the most recent days). Totals still cover all calls. |
 
 `parse_duration` returns seconds for a whole number with a unit: `s`, `m`, `h`,
@@ -191,8 +201,8 @@ UTC/offset timestamps, UTC `YYYY-MM-DD` dates, or nonnegative Unix seconds.
 `utc_day_string(ts)` formats Unix seconds as UTC `YYYY-MM-DD`.
 
 The summary holds totals, the resolved frozen window (`window_since_ts`,
-`window_until_ts`), the bytes read, the malformed lines before filtering
-and these breakdowns:
+`window_until_ts`), the bytes read, the malformed lines before filtering,
+the excluded selftest/torture count (`selftest_excluded`) and these breakdowns:
 
 | Field | One row per |
 |---|---|
@@ -226,6 +236,15 @@ Fallback rows without a reason come from old shims and never match an attempt.
 
 Latency uses monotonic microseconds. Peak RSS uses KiB. Percentiles use the
 exact nearest rank. Sums saturate at the unsigned limit.
+
+Use `selftest_excluded_notice(summary.selftest_excluded)` to render the
+transparent count line in text reports (`(N selftest/torture events excluded;
+pass --include-selftest to include)`, or `""` when zero). `StatsSummary`
+serializes `selftest_excluded` directly in JSON via `std.json.encode`. Use
+`is_selftest_event(event)`, `is_selftest_cmd(cmd)`,
+`is_selftest_project(project)`, `is_selftest_path(path)` and `env_selftest()`
+to share the exact classification across consumers. Real repositories and
+non-fixture worktrees (such as `/tmp/bsynth-v0701`) remain visible.
 
 `load_stats(path, days, tool, project, now_ts)` is the 0.1.0 call. It runs
 `query_stats` with these filters. Pass zero days for all history and empty

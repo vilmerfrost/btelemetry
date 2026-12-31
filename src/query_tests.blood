@@ -666,6 +666,7 @@ priv fn owned(r: Row) -> TelemetryEvent {
         parent_tool: std.text.from_utf8_slice(r.parent_tool) ?? "?",
         handle_kind: std.text.from_utf8_slice(r.handle_kind) ?? "?",
         cache_state: std.text.from_utf8_slice(r.cache_state) ?? "?",
+        selftest: r.selftest,
     }
 }
 

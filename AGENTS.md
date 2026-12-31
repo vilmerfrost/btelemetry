@@ -10,10 +10,18 @@ symbols with `blood show` and check `blood map --hotspots`.
   getrusage adapter. No external dependencies or background workers.
 - Preserve the nine JSON keys, the optional keys (`model`, `account`,
   `provider`, `session`, `worktree`, `outcome`, `trace_id`, `parent_tool`,
-  `handle_kind`, `cache_state`), byte
+  `handle_kind`, `cache_state`, `selftest`), byte
   limits (`<= 512`), opt-outs, link checks, private permissions, one write per
-  record and one backup. Never capture argv. Lines from 0.1.0, 0.2.x and 0.3.0 must
-  stay readable, and a record without optional fields must keep the 0.1.0 bytes.
+  record and one backup. Never capture argv. Lines from 0.1.0, 0.2.x, 0.3.0 and
+  0.4.0 must stay readable, and a record without optional fields must keep the
+  0.1.0 bytes.
+- Exclude selftest, torture, mutation and synthetic temp-fixture runs from
+  production summaries by default (`selftest_excluded` in `StatsSummary`,
+  `include_selftest` / `only_selftest` in `StatsQuery`,
+  `selftest_excluded_notice` for text reports). Preserve `"selftest":true`
+  during 512-byte shortening, check `BLOODTOOLS_SELFTEST` / `BTEST_SELFTEST`
+  and `cwd` at write time, and never hide real user repositories or generic
+  `--exclude-tmp` scratch directories.
 - Keep `Outcome.ExpectedMiss` (`expected_miss`) explicit. Never infer a miss
   from exit 1. Preserve its exit code and outcome. Exclude explicit misses
   from all error counts, failure lists and `errors_only`.

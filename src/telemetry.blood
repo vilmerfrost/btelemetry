@@ -76,6 +76,7 @@ pub struct Span {
     pub parent_tool: str = "",
     pub handle_kind: str = "",
     pub cache_state: str = "",
+    pub selftest: bool = false,
 }
 
 // One write of at most this many bytes, LF included. POSIX guarantees 512 for pipes.
@@ -115,6 +116,8 @@ pub struct TelemetryEvent {
     pub handle_kind: str = "",
     @std.Json(omit_empty)
     pub cache_state: str = "",
+    @std.Json(omit_empty)
+    pub selftest: Option<bool> = .None,
 }
 
 /// Who ran the call and in which session/worktree. A missing or refused value is empty.
@@ -310,6 +313,7 @@ pub fn with_trace_id(mut s: Span, value: str) { s.trace_id = trace_id_label(valu
 pub fn with_parent_tool(mut s: Span, value: str) { s.parent_tool = tool_token(value) }
 pub fn with_handle_kind(mut s: Span, value: str) { s.handle_kind = tool_token(value) }
 pub fn with_cache_hit(mut s: Span, hit: bool) { s.cache_state = if hit { "warm" } else { "cold" } }
+pub fn with_selftest(mut s: Span, value: bool) { s.selftest = value }
 
 priv fn new_span(tool: str, cmd: str, start_ns: i64) -> Span {
     Span { tool: label(tool), cmd: label(cmd), start_ns, out_bytes: 0 }
@@ -431,17 +435,21 @@ priv fn record_call_inner(s: Span, us: u64, out_bytes: u64, exit_code: u8, outco
     let cwd = current_dir()
     if cwd.is_empty() { return }
     let project = if cwd == (std.sys.Env.var("HOME") ?? "") { "" } else { project_at(cwd) }
+    let cmd = label(s.cmd)
+    let selftest = s.selftest || env_selftest() || is_selftest_cmd_bytes(cmd) ||
+        is_selftest_path_bytes(cwd) || is_selftest_project_bytes(project)
     let who = env_attribution()
     let trace = if s.trace_id.is_empty() { std.sys.Env.var("BLOODTOOLS_TRACE_ID") ?? "" } else { s.trace_id.clone() }
     let parent = if s.parent_tool.is_empty() { std.sys.Env.var("BLOODTOOLS_PARENT_TOOL") ?? "" } else { s.parent_tool.clone() }
     let line = event_line(TelemetryEvent {
-        ts: std.sys.Clock.wall().ns / 1000000000, tool: move name, cmd: label(s.cmd),
+        ts: std.sys.Clock.wall().ns / 1000000000, tool: move name, cmd: move cmd,
         project: move project, us, rss_kb: peak_rss_kb(), out_bytes,
         est_tokens: out_bytes / 4 + if out_bytes % 4 == 0 { 0u64 } else { 1u64 },
         exit: exit_code, model: who.model.clone(), account: who.account.clone(), provider: who.provider.clone(),
         session: who.session.clone(), worktree: who.worktree.clone(), outcome: outcome_label(outcome),
         trace_id: trace_id_label(trace), parent_tool: tool_token(parent), handle_kind: tool_token(s.handle_kind),
         cache_state: if is_cache_state(s.cache_state) { s.cache_state.clone() } else { "" },
+        selftest: if selftest { .Some(true) } else { .None },
     })
     try { append_line(path, line)? }
     catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }

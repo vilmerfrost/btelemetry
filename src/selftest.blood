@@ -1,0 +1,148 @@
+namespace btelemetry
+
+priv fn is_truthy_env(value: str) -> bool {
+    value == "1" || value == "true"
+}
+
+/// Returns true when `BLOODTOOLS_SELFTEST` or `BTEST_SELFTEST` marks a selftest
+/// or torture run (`"1"` or `"true"`).
+pub fn env_selftest() -> bool needs { std.sys.Env } {
+    is_truthy_env(std.sys.Env.var("BLOODTOOLS_SELFTEST") ?? "") ||
+        is_truthy_env(std.sys.Env.var("BTEST_SELFTEST") ?? "")
+}
+
+/// True for commands that run internal torture, mutation, parity or selftest suites.
+pub fn is_selftest_cmd(cmd: str) -> bool { is_selftest_cmd_bytes(cmd) }
+
+priv fn is_selftest_cmd_bytes(raw: [u8]) -> bool {
+    std.bytes.eq(raw, "torture-check") || std.bytes.eq(raw, "torture") ||
+        std.bytes.eq(raw, "mutate-check") || std.bytes.eq(raw, "selftest") ||
+        std.bytes.eq(raw, "selftests") || std.bytes.eq(raw, "verify-parity") ||
+        std.bytes.starts_with(raw, "torture-") || std.bytes.ends_with(raw, "-torture") ||
+        std.bytes.starts_with(raw, "selftest-") || std.bytes.ends_with(raw, "-selftest") ||
+        std.bytes.ends_with(raw, "-selftests")
+}
+
+// Strips one optional leading `.` and any `.blood-tmp-*` suffix added by TempDir.
+priv fn strip_blood_tmp(raw: [u8]) -> [u8] from { raw } {
+    if raw.len() == 0 { return raw }
+    let base = if raw[0] == '.' { raw[1..] } else { raw }
+    let marker = std.bytes.find(base, 0, base.len(), ".blood-tmp-")
+    base[0..marker]
+}
+
+priv fn is_sep(c: u8) -> bool { c == '-' || c == '_' }
+
+// Matches `needle` delimited by start/end or `-`/`_`.
+priv fn has_token(raw: [u8], needle: str) -> bool {
+    let pos = 0u64
+    while pos + needle.len() <= raw.len() {
+        let hit = std.bytes.find(raw, pos, raw.len(), needle)
+        if hit >= raw.len() { return false }
+        let left = hit == 0 || is_sep(raw[hit - 1])
+        let end = hit + needle.len()
+        let right = end == raw.len() || is_sep(raw[end])
+        if left && right { return true }
+        pos = hit + 1
+    }
+    false
+}
+
+priv fn starts_with_token(raw: [u8], prefix: str) -> bool {
+    std.bytes.starts_with(raw, prefix) && (raw.len() == prefix.len() || is_sep(raw[prefix.len()]))
+}
+
+priv fn contains_bytes(raw: [u8], needle: str) -> bool {
+    std.bytes.find(raw, 0, raw.len(), needle) < raw.len()
+}
+
+/// True for synthetic torture, mutation, QA or selftest fixture project names.
+/// Keeps real repositories and generic `--exclude-tmp` scratch dirs visible.
+pub fn is_selftest_project(name: str) -> bool { is_selftest_project_bytes(name) }
+
+priv fn is_selftest_project_bytes(raw: [u8]) -> bool {
+    let base = strip_blood_tmp(raw)
+    if base.len() == 0 { return false }
+    if has_token(base, "torture") || has_token(base, "selftest") || has_token(base, "selftests") ||
+        contains_bytes(base, "-torture") || contains_bytes(base, "_torture") ||
+        contains_bytes(base, "-selftest") || contains_bytes(base, "_selftest") {
+        return true
+    }
+    starts_with_token(base, "btest-mutate") || starts_with_token(base, "btest-parity") ||
+        std.bytes.starts_with(base, "btest-unit-") || std.bytes.starts_with(base, "btest-seatbelt-") ||
+        std.bytes.starts_with(base, "btest-clone-") || std.bytes.starts_with(base, "bbrain-qa") ||
+        std.bytes.starts_with(base, "bbrain-test-") || std.bytes.starts_with(base, "bbrain-wal-storm-") ||
+        std.bytes.starts_with(base, "bbrain-mcp-hammer-") || std.bytes.starts_with(base, "bsynth-qa") ||
+        std.bytes.starts_with(base, "bsynth-test-") || std.bytes.starts_with(base, "bsynth-scan-") ||
+        std.bytes.starts_with(base, "bsynth-pr-") || std.bytes.starts_with(base, "bsynth-nw-") ||
+        std.bytes.starts_with(base, "bsynth-fp-") || std.bytes.starts_with(base, "bsynth-stale-") ||
+        std.bytes.starts_with(base, "bsynth-nightwatch-") ||
+        (std.bytes.starts_with(base, "bcode-") && has_token(base, "qa")) ||
+        starts_with_token(base, "bsap-parity") || std.bytes.starts_with(base, "bcomp-mcp-test-") ||
+        std.bytes.starts_with(base, "bcomp-pack-test-") || starts_with_token(base, "bedit-test") ||
+        starts_with_token(base, "bsandbox-test") || std.bytes.starts_with(base, "bssh_mux_test_") ||
+        std.bytes.starts_with(base, "bssh_stall_test_") || std.bytes.starts_with(base, "bssh_tmo_test_")
+}
+
+priv fn temp_tail(raw: [u8]) -> Option<[u8]> from { raw } {
+    if std.bytes.starts_with(raw, "/tmp/") { return .Some(raw[5..]) }
+    if std.bytes.starts_with(raw, "/private/tmp/") { return .Some(raw[13..]) }
+    if std.bytes.starts_with(raw, "/var/tmp/") { return .Some(raw[9..]) }
+    if std.bytes.starts_with(raw, "/private/var/tmp/") { return .Some(raw[17..]) }
+    if std.bytes.starts_with(raw, "/var/folders/") || std.bytes.starts_with(raw, "/private/var/folders/") {
+        let hit = std.bytes.find(raw, 0, raw.len(), "/T/")
+        if hit < raw.len() { return .Some(raw[hit + 3..]) }
+    }
+    .None
+}
+
+// Keep real versioned or branch worktrees such as `/tmp/bsynth-v0701` visible.
+priv fn is_worktree_slug(rest: [u8]) -> bool {
+    (rest.len() >= 2 && rest[0] == 'v' && is_digit(rest[1])) ||
+        std.bytes.eq(rest, "main") || std.bytes.starts_with(rest, "feat-") ||
+        std.bytes.starts_with(rest, "fix-") || std.bytes.starts_with(rest, "polish")
+}
+
+/// True when a working directory path sits inside a synthetic torture, QA or
+/// selftest fixture directory (even when a nested git repo has a plain basename).
+pub fn is_selftest_path(path: str) -> bool { is_selftest_path_bytes(path) }
+
+priv fn is_selftest_path_bytes(raw: [u8]) -> bool {
+    let pos = 0u64
+    while pos < raw.len() {
+        let slash = std.bytes.find_byte(raw, pos, raw.len(), '/')
+        let seg = raw[pos..slash]
+        if seg.len() > 0 && is_selftest_project_bytes(seg) { return true }
+        pos = if slash < raw.len() { slash + 1 } else { raw.len() }
+    }
+    if temp_tail(raw) is .Some(tail) {
+        let at = 0u64
+        while at < tail.len() {
+            let slash = std.bytes.find_byte(tail, at, tail.len(), '/')
+            let base = strip_blood_tmp(tail[at..slash])
+            if base.len() > 0 {
+                if std.bytes.starts_with(base, "bsynth-") && !is_worktree_slug(base[7..]) { return true }
+                if has_token(base, "fixture") || has_token(base, "fixtures") { return true }
+            }
+            at = if slash < tail.len() { slash + 1 } else { tail.len() }
+        }
+    }
+    false
+}
+
+priv fn is_selftest_row(row: Row) -> bool {
+    (row.selftest ?? false) || is_selftest_cmd_bytes(row.cmd) || is_selftest_project_bytes(row.project)
+}
+
+/// True when a decoded event belongs to a selftest, torture, mutation or synthetic fixture run.
+pub fn is_selftest_event(e: TelemetryEvent) -> bool {
+    (e.selftest ?? false) || is_selftest_cmd_bytes(e.cmd) || is_selftest_project_bytes(e.project)
+}
+
+/// Transparent footer notice for text reports when selftest/torture events were excluded.
+/// Returns `""` when `excluded == 0`.
+pub fn selftest_excluded_notice(excluded: u64) -> str {
+    if excluded == 0 { return "" }
+    if excluded == 1 { return "(1 selftest/torture event excluded; pass --include-selftest to include)" }
+    "($excluded selftest/torture events excluded; pass --include-selftest to include)"
+}

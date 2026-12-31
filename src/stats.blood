@@ -25,6 +25,7 @@ pub fn parse_kind(value: str) -> Option<EventKind> {
     }
 }
 
+@derive(std.Json)
 pub struct ToolStats {
     pub name: str,
     pub cold_under: u64 = 0,
@@ -42,6 +43,7 @@ pub struct ToolStats {
     pub total_est_tokens: u64 = 0,
 }
 
+@derive(std.Json)
 pub struct CmdStats {
     pub tool: str,
     pub cmd: str,
@@ -52,11 +54,12 @@ pub struct CmdStats {
     pub p95_us: u64,
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct ExitCount { pub exit: u8, pub calls: u64 }
 
 /// A command with at least one failure. `calls` includes the successes, so the rate
 /// stays true under `errors_only`.
+@derive(std.Json)
 pub struct ErrorStats {
     pub tool: str,
     pub cmd: str,
@@ -66,9 +69,11 @@ pub struct ErrorStats {
     pub exits: Vec<ExitCount>,
 }
 
+@derive(std.Json)
 pub struct FailureCount { pub tool: str, pub cmd: str, pub exit: u8, pub calls: u64 }
 
 /// One model, account, provider, or session. The empty name holds calls without attribution.
+@derive(std.Json)
 pub struct AttributionStats {
     pub name: str,
     pub calls: u64,
@@ -89,6 +94,7 @@ pub struct AttributionStats {
 }
 
 /// One UTC calendar day (`YYYY-MM-DD`) in chronological order.
+@derive(std.Json)
 pub struct DayStats {
     pub day: str,
     pub calls: u64,
@@ -107,6 +113,7 @@ pub struct DayStats {
 }
 
 /// Calls grouped by effective outcome, including explicitly recorded lookup misses.
+@derive(std.Json)
 pub struct OutcomeStats {
     pub outcome: str,
     pub calls: u64,
@@ -117,6 +124,7 @@ pub struct OutcomeStats {
 }
 
 /// One identified chain. Durations sum the calls, including any overlapping time.
+@derive(std.Json)
 pub struct TraceStats {
     pub trace_id: str,
     pub tools: Vec<str> = [],
@@ -127,7 +135,7 @@ pub struct TraceStats {
     pub expected_miss: u64 = 0,
 }
 
-@derive(std.Default)
+@derive(std.Default, std.Json)
 pub struct StatsSummary {
     pub total_calls: u64 = 0,
     pub total_errors: u64 = 0,
@@ -137,6 +145,7 @@ pub struct StatsSummary {
     pub by_tool: Vec<ToolStats> = [],
     pub by_project: Vec<ToolStats> = [],
     pub malformed_lines: u64 = 0,
+    pub selftest_excluded: u64 = 0,
     pub log_bytes: u64 = 0,
     pub by_cmd: Vec<CmdStats> = [],
     pub by_error: Vec<ErrorStats> = [],
@@ -179,6 +188,10 @@ pub struct StatsQuery {
     pub errors_only: bool = false,
     /// Skips the projects that `is_tmp_project` names.
     pub exclude_tmp: bool = false,
+    /// Include selftest and torture runs excluded from production stats by default.
+    pub include_selftest: bool = false,
+    /// Select only selftest and torture runs. Overrides `include_selftest`.
+    pub only_selftest: bool = false,
     /// Rows to keep in each breakdown, busiest first (`by_day` keeps the most recent days).
     /// Totals still cover all matching calls.
     pub top_n: u64 = 0,
@@ -490,7 +503,16 @@ priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.s
             s.total.malformed_lines += 1
             continue
         }
-        if selected(row, w, q) { add_row(mut s, row, q) }
+        if selected(row, w, q) {
+            let selftest = is_selftest_row(row)
+            if q.only_selftest {
+                if selftest { add_row(mut s, row, q) }
+            } else if !q.include_selftest && selftest {
+                s.total.selftest_excluded += 1
+            } else {
+                add_row(mut s, row, q)
+            }
+        }
     }
 }
 

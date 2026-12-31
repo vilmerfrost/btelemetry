@@ -1,0 +1,308 @@
+namespace btelemetry
+
+priv fn make_event(tool: str, cmd: str, project: str, ts: i64, exit: u8) -> TelemetryEvent {
+    TelemetryEvent {
+        ts, tool: tool.clone(), cmd: cmd.clone(), project: project.clone(),
+        us: 100, rss_kb: 2048, out_bytes: 16, est_tokens: 4, exit,
+    }
+}
+
+test "selftest classification covers torture, mutate, selftest and synthetic fixtures without hiding real work" {
+    for cmd in [
+        "torture-check", "torture", "mutate-check", "selftest", "selftests",
+        "verify-parity", "torture-fast", "run-torture", "selftest-darwin", "run-selftest", "run-selftests",
+    ] {
+        assert is_selftest_cmd(cmd)
+    }
+    for cmd in [
+        "", "run", "pytest", "test", "check", "scan", "status", "commit", "search",
+        "read", "query", "pack", "diff", "doctor", "stats", "shard", "canary", "watch", "help", "version",
+    ] {
+        assert !is_selftest_cmd(cmd)
+    }
+
+    for proj in [
+        "btest-torture-abc", "btest-tortureAb12Cd", ".btest-torture-.blood-tmp-1a-0",
+        "btest-mutate-xyz", "btest-parity-1", "btest-unit-sb-1", "btest-seatbelt-1", "btest-clone-1",
+        "bbrain-qa", "bbrain-qa1", "bbrain-qa-v2", "bbrain-torture-v20a-1", "bbrain-test-9",
+        "bbrain-wal-storm-1", "bbrain-mcp-hammer-1",
+        "bsynth-qa1-handle-1", ".bsynth-qa1-handle-.blood-tmp-9f-0", "bsynth-torture-1",
+        "bsynth-scan-buggy-1", "bsynth-pr-buggy-1", "bsynth-nw-e2e-1", "bsynth-fp-reg-1",
+        "bsynth-stale-fp-1", "bsynth-nightwatch-1", "bsynth-test-1",
+        "bcloud-torture-1", ".bprep-torture.blood-tmp-1a-0", "bprove-torture", "bproxy-torture",
+        "bsap-torture", "bsap-parity-1", "bssh_torture_1", "bcode-v280-qa-1",
+        "bcomp-mcp-test-1", "bcomp-pack-test-1", "bedit-test-1", "bsandbox-test-1",
+        "my-selftest-1", "tool_selftest_2", "selftest-suite", "selftests",
+    ] {
+        assert is_selftest_project(proj)
+    }
+
+    // Real user repos and generic --exclude-tmp scratch dirs MUST NOT be misclassified.
+    for proj in [
+        "", "btest", "bbrain", "bsynth", "bcode", "bgit", "blint", "btelemetry", "bloodtools",
+        "btelemetry-v0701", "bsynth-v0701", "btest-v0701", "bbrain-feat-search",
+        "my-app", "demo", "qa", "qa-portal", "test-runner", "mutation-engine", "distortured",
+        ".github", ".demo", "tmp.Ab12", ".tmp-probe", "bmerge-testcopy-x1", "amem-summary-9",
+        ".blint-branch.blood-tmp-abc", "probe.blood-tmp-123",
+    ] {
+        assert !is_selftest_project(proj)
+    }
+
+    for path in [
+        "/tmp/btest-torture-abc/repo",
+        "/private/tmp/btest-torture-123/sub/app",
+        "/tmp/.btest-torture-.blood-tmp-1a-0/repo",
+        "/var/folders/ab/cd/T/.bprep-torture.blood-tmp-1a-0/ws",
+        "/tmp/bbrain-qa1/ws",
+        "/tmp/bsynth-dirty-123",
+        "/private/tmp/bsynth-exit-99/repo",
+        "/tmp/bsynth-scan-buggy-1/repo",
+        "/tmp/mytool-fixture-1/repo",
+        "/var/tmp/demo-fixtures-2/app",
+    ] {
+        assert is_selftest_path(path)
+    }
+
+    // Real workspaces, including non-fixture worktrees under /tmp, stay visible.
+    for path in [
+        "", "/", "/workspace/btest", "/workspace/bsynth", "/workspace/bbrain",
+        "/workspace/bsynth-demo", "/workspace/my-fixtures", "/workspace/qa-portal",
+        "/tmp/btelemetry-v0701", "/tmp/bsynth-v0701", "/tmp/bsynth-main",
+        "/tmp/bsynth-feat-scan", "/tmp/bsynth-fix-race", "/tmp/my-real-repo",
+        "/var/folders/ab/cd/T/my-worktree",
+    ] {
+        assert !is_selftest_path(path)
+    }
+}
+
+test "default stats exclude selftest and torture events with transparent count and JSON field" {
+    provide { std.sys.MemFs } {
+        let log1 = ""
+        let log0 = ""
+        // 3 production events (1 real failure, 2 ok) + 1 prod shim fallback
+        let p1 = make_event("btest", "run", "my-app", 100, 0)
+        p1.model = "claude-opus-5-6"
+        p1.cache_state = "cold"
+        p1.us = 200000
+        put(mut log1, p1)
+
+        let p2 = make_event("bgit", "status", "my-app", 110, 0)
+        p2.model = "claude-opus-5-6"
+        put(mut log0, p2)
+
+        let p3 = make_event("bcode", "search", "my-app", 120, 1)
+        p3.model = "claude-opus-5-6"
+        put(mut log0, p3)
+
+        // 6 selftest/torture events across backup & current logs (5 planted failures!)
+        // 1) torture-check subcommand (in backup log.1)
+        let s1 = make_event("btest", "torture-check", "btest", 105, 1)
+        s1.model = "claude-opus-5-6"
+        put(mut log1, s1)
+        // 2) mutate-check subcommand
+        let s2 = make_event("btest", "mutate-check", "btest", 112, 1)
+        s2.model = "claude-opus-5-6"
+        put(mut log0, s2)
+        // 3) selftests subcommand
+        let s3 = make_event("btest", "selftests", "btest", 113, 0)
+        s3.model = "claude-opus-5-6"
+        put(mut log0, s3)
+        // 4) explicit selftest: true marker on a normal-looking repo/cmd
+        let s4 = make_event("btest", "pytest", "my-app", 114, 1)
+        s4.model = "claude-opus-5-6"
+        s4.selftest = .Some(true)
+        s4.cache_state = "cold"
+        s4.us = 5000000
+        put(mut log0, s4)
+        // 5) historical synthetic fixture project name (no selftest key)
+        let s5 = make_event("bbrain", "query", "bbrain-qa1", 115, 2)
+        s5.model = "claude-opus-5-6"
+        put(mut log0, s5)
+        // 6) shim fallback inside a torture fixture project
+        let s6 = make_event("bshim", "git-fallback:status", "btest-torture-42", 116, 1)
+        s6.model = "claude-opus-5-6"
+        put(mut log0, s6)
+
+        // 1 out-of-window selftest event (must NOT inflate selftest_excluded!)
+        let old_s = make_event("btest", "torture-check", "btest", 10, 1)
+        put(mut log1, old_s)
+
+        std.sys.write_text("log.1", log1)?
+        std.sys.write_text("log", log0)?
+
+        // Default query: production stats are clean and report selftest_excluded = 6.
+        let prod = query_stats("log", StatsQuery { since_ts: .Some(50) }, 200)
+        assert prod.malformed_lines == 0
+        assert prod.total_calls == 3 && prod.total_errors == 1
+        assert prod.selftest_excluded == 6
+        assert selftest_excluded_notice(prod.selftest_excluded) == "(6 selftest/torture events excluded; pass --include-selftest to include)"
+        assert selftest_excluded_notice(1) == "(1 selftest/torture event excluded; pass --include-selftest to include)"
+        assert selftest_excluded_notice(0).is_empty()
+        // JSON serialization includes selftest_excluded cleanly.
+        let encoded = std.json.encode(prod)
+        assert encoded.contains("\"selftest_excluded\":6")
+        // Production failure rate & shim hit rate are unpolluted by torture failures!
+        assert prod.by_error.len() == 1 && prod.by_error[0].tool == "bcode"
+        assert prod.top_failures.len() == 1 && prod.top_failures[0].tool == "bcode"
+        assert prod.by_model[0].shim_blood_calls == 3 && prod.by_model[0].shim_fallbacks == 0
+        assert prod.by_model[0].shim_hit_rate_pct == .Some(100.0)
+        assert prod.by_tool[0].cold_under == 1 && prod.by_tool[0].cold_over == 0
+        // Reconciliation holds across all groupings.
+        assert sum_tools(prod.by_tool) == prod.total_calls
+        assert sum_tools(prod.by_project) == prod.total_calls
+        assert sum_attr(prod.by_model) == prod.total_calls
+        assert sum_outcomes(prod.by_outcome) == prod.total_calls
+
+        // Tool-filtered query only counts matching excluded selftest events.
+        let only_bbrain = query_stats("log", StatsQuery { since_ts: .Some(50), tool: "bbrain" }, 200)
+        assert only_bbrain.total_calls == 0 && only_bbrain.selftest_excluded == 1
+
+        // --include-selftest restores all 9 in-window events and zeroes selftest_excluded.
+        let all = query_stats("log", StatsQuery { since_ts: .Some(50), include_selftest: true }, 200)
+        assert all.total_calls == 9 && all.total_errors == 6 && all.selftest_excluded == 0
+        assert selftest_excluded_notice(all.selftest_excluded).is_empty()
+        assert std.json.encode(all).contains("\"selftest_excluded\":0")
+        assert sum_tools(all.by_tool) == all.total_calls
+        assert sum_attr(all.by_model) == all.total_calls
+
+        // --only-selftest inspects only the 6 selftest/torture events (and overrides include_selftest).
+        let self_only = query_stats("log", StatsQuery { since_ts: .Some(50), only_selftest: true }, 200)
+        assert self_only.total_calls == 6 && self_only.total_errors == 5 && self_only.selftest_excluded == 0
+        assert sum_tools(self_only.by_tool) == self_only.total_calls
+        let both_flags = query_stats("log", StatsQuery { since_ts: .Some(50), include_selftest: true, only_selftest: true }, 200)
+        assert both_flags.total_calls == 6 && both_flags.total_errors == 5 && both_flags.selftest_excluded == 0
+
+        // Explicit event helper matches query classification.
+        assert !is_selftest_event(p1) && !is_selftest_event(p2) && !is_selftest_event(p3)
+        assert is_selftest_event(s1) && is_selftest_event(s2) && is_selftest_event(s3)
+        assert is_selftest_event(s4) && is_selftest_event(s5) && is_selftest_event(s6)
+    }
+}
+
+test "write-time env markers, span marker and selftest cmd persist selftest:true without breaking production bytes" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            // 1) Normal production call: selftest key MUST be absent.
+            finish(begin("bgit", "status"), 0)
+            // 2) Explicit span marker.
+            let span = begin("btest", "run")
+            with_selftest(mut span, true)
+            finish(span, 1)
+            // 3) BLOODTOOLS_SELFTEST=1 env marker.
+            std.sys.Env.Test.set("BLOODTOOLS_SELFTEST", "1")
+            assert env_selftest()
+            record_call("bcode", "search", 15, 0, 1)
+            std.sys.Env.Test.set("BLOODTOOLS_SELFTEST", "0")
+            assert !env_selftest()
+            // 4) BTEST_SELFTEST=1 env marker.
+            std.sys.Env.Test.set("BTEST_SELFTEST", "1")
+            assert env_selftest()
+            record_call("btest", "pytest", 20, 0, 1)
+            std.sys.Env.Test.set("BTEST_SELFTEST", "")
+            assert !env_selftest()
+            // 5) torture-check command auto-tags selftest:true.
+            record_call("bsynth", "torture-check", 25, 0, 1)
+        }
+        let lines = std.sys.Fs.read_text(path)?.trim().lines()
+        assert lines.len() == 5
+        assert !lines[0].contains("selftest")
+        for i in 1u64..5 {
+            assert lines[i].ends_with(",\"selftest\":true}")
+            assert own_row(lines[i]).is_some() && same_row(lines[i])
+            let e = std.json.decode<TelemetryEvent>(lines[i])?
+            assert e.selftest == .Some(true) && is_selftest_event(e)
+        }
+        let prod = query_stats(path, StatsQuery {}, std.i64.MAX)
+        assert prod.total_calls == 1 && prod.total_errors == 0 && prod.selftest_excluded == 4
+        let inc = query_stats(path, StatsQuery { include_selftest: true }, std.i64.MAX)
+        assert inc.total_calls == 5 && inc.total_errors == 4 && inc.selftest_excluded == 0
+        let only = query_stats(path, StatsQuery { only_selftest: true }, std.i64.MAX)
+        assert only.total_calls == 4 && only.total_errors == 4 && only.selftest_excluded == 0
+    }
+}
+
+test "selftest marker survives 512-byte cap and reader parity checks" {
+    let long = std.text.join(["x" for _ in 0u64..32], "")
+    let max48 = std.text.join(["m" for _ in 0u64..48], "")
+    let full = TelemetryEvent {
+        ts: std.i64.MAX, tool: long.clone(), cmd: long.clone(), project: "$long$long", us: std.u64.MAX,
+        rss_kb: std.u64.MAX, out_bytes: std.u64.MAX, est_tokens: std.u64.MAX, exit: 255,
+        model: max48.clone(), account: max48.clone(), provider: max48.clone(),
+        session: max48.clone(), worktree: max48.clone(), outcome: "expected_red",
+        trace_id: "$long$long", parent_tool: long.clone(), handle_kind: long.clone(),
+        cache_state: "cold", selftest: .Some(true),
+    }
+    let line = event_line(move full)
+    assert line.len() <= RECORD_CAP && line.ends_with(",\"selftest\":true}\n")
+    let decoded = std.json.decode<TelemetryEvent>(line)?
+    assert decoded.selftest == .Some(true) && decoded.trace_id == "$long$long"
+    assert decoded.cache_state == "cold" && decoded.outcome == "expected_red"
+
+    // Fast path, cursor path, and full decode must agree on every selftest encoding.
+    let base = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":4,"exit":0"#
+    for tail in [
+        r#","selftest":true}"#,
+        r#","selftest":false}"#,
+        r#","selftest":null}"#,
+        r#","selftest":true,"model":"demo"}"#,
+        r#","s\u0065lftest":true}"#,
+        r#","s\u0065lftest":false}"#,
+        r#","selftest":1}"#,
+        r#","selftest":"true"}"#,
+        r#","selftest":true,"selftest":true}"#,
+        r#","selftest":true,"s\u0065lftest":false}"#,
+    ] {
+        assert same_row("$base$tail")
+    }
+    assert own_row("$base,\"selftest\":true}").is_some()
+    let r_true = fast_row("$base,\"selftest\":true}") ?? event("bad", "", 0)
+    assert r_true.selftest == .Some(true)
+    let r_false = fast_row("$base,\"selftest\":false}") ?? event("bad", "", 0)
+    assert r_false.selftest == .Some(false)
+    assert fast_row("$base,\"selftest\":1}").is_none()
+    assert fast_row("$base,\"selftest\":\"true\"}").is_none()
+    assert fast_row("$base,\"selftest\":true,\"selftest\":true}").is_none()
+}
+
+test "selftest interacts cleanly with errors_only, reset_tool and nested torture TempDir" {
+    provide { std.sys.Host } {
+        // Real TempDir with torture prefix + nested git repo with plain basename.
+        let tdir = std.r#test.TempDir.with_prefix("btest-torture-")?
+        defer std.r#test.TempDir.close(move tdir)?
+        let nested = tdir.join("nested-app")?
+        std.sys.Fs.make_dir_all("$nested/.git")?
+        assert detect_project(nested) == "nested-app"
+        assert !is_selftest_project("nested-app")
+        assert is_selftest_path(nested)
+
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let prod_ok = event_line(make_event("bgit", "status", "my-app", 100, 0))
+        let prod_err = event_line(make_event("bgit", "status", "my-app", 101, 1))
+        let self_ok = event_line(TelemetryEvent {
+            ts: 102, tool: "bgit", cmd: "status", project: "my-app",
+            us: 50, rss_kb: 1024, out_bytes: 0, est_tokens: 0, exit: 0, selftest: .Some(true),
+        })
+        let self_err = event_line(TelemetryEvent {
+            ts: 103, tool: "bcode", cmd: "search", project: "my-app",
+            us: 50, rss_kb: 1024, out_bytes: 0, est_tokens: 0, exit: 1, selftest: .Some(true),
+        })
+        std.sys.write_text(path, "$prod_ok$prod_err$self_ok$self_err")?
+
+        // errors_only excludes selftest failures and keeps prod error rate accurate (50%).
+        let err_prod = query_stats(path, StatsQuery { errors_only: true }, 200)
+        assert err_prod.total_calls == 1 && err_prod.total_errors == 1 && err_prod.selftest_excluded == 2
+        assert err_prod.by_error.len() == 1 && err_prod.by_error[0].error_rate_pct == 50.0
+        let err_all = query_stats(path, StatsQuery { errors_only: true, include_selftest: true }, 200)
+        assert err_all.total_calls == 2 && err_all.total_errors == 2 && err_all.selftest_excluded == 0
+
+        // Selective reset keeps selftest:true lines byte-for-byte for untouched tools.
+        assert reset_tool(path, "bgit")? == 3
+        assert std.sys.Fs.read_text(path)? == self_err
+    }
+}
