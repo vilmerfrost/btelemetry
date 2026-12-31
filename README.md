@@ -85,9 +85,11 @@ btelemetry.finish(span, 0)
   `BTEST_SELFTEST=1` is set, when the command is a torture, mutation, parity
   or selftest runner (`torture-check`, `torture`, `mutate-check`, `selftest`,
   `selftests`, `verify-parity`), or when the working directory sits inside a
-  synthetic torture/QA fixture directory (such as `/tmp/btest-torture-*`,
-  `/tmp/bbrain-qa*`, or `/tmp/bsynth-*` fixtures). Normal production runs omit
-  the key.
+  temporary directory (`/tmp`, `/private/tmp`, `/var/folders`, `$TMPDIR`) under
+  a known bloodtools synthetic fixture prefix (such as `btest-torture-*`,
+  `bbrain-qa*`, `bsynth-torture-*`, or `bsynth-qa*`). Real repositories and
+  non-fixture paths (such as `selftest-demo`, `/tmp/bsynth-release-1`, or
+  `/tmp/bsynth-v0701/tests/fixtures`) stay visible and omit the key.
 
 ## Attribute calls
 

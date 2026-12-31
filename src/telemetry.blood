@@ -437,7 +437,7 @@ priv fn record_call_inner(s: Span, us: u64, out_bytes: u64, exit_code: u8, outco
     let project = if cwd == (std.sys.Env.var("HOME") ?? "") { "" } else { project_at(cwd) }
     let cmd = label(s.cmd)
     let selftest = s.selftest || env_selftest() || is_selftest_cmd_bytes(cmd) ||
-        is_selftest_path_bytes(cwd) || is_selftest_project_bytes(project)
+        is_selftest_cwd(cwd)
     let who = env_attribution()
     let trace = if s.trace_id.is_empty() { std.sys.Env.var("BLOODTOOLS_TRACE_ID") ?? "" } else { s.trace_id.clone() }
     let parent = if s.parent_tool.is_empty() { std.sys.Env.var("BLOODTOOLS_PARENT_TOOL") ?? "" } else { s.parent_tool.clone() }

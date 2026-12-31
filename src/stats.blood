@@ -443,6 +443,14 @@ priv fn add_trace(mut s: Scan, row: Row, tool: u32, failed: bool, miss: bool) {
     if miss { s.total.by_trace[id].expected_miss += 1 }
 }
 
+priv fn is_expected_miss(row: Row) -> bool {
+    std.bytes.eq(row.outcome, "expected_miss")
+}
+
+priv fn is_failed_row(row: Row) -> bool {
+    row.exit != 0 && !is_expected_miss(row)
+}
+
 priv fn add_row(mut s: Scan, row: Row, q: StatsQuery) {
     s.key.clear()
     s.key.push_bytes(row.tool)
@@ -450,7 +458,7 @@ priv fn add_row(mut s: Scan, row: Row, q: StatsQuery) {
     s.key.push_bytes(row.cmd)
     let cmd = row_of(mut s.cmds, s.key)
     s.cmds.rows[cmd.to_u64()].seen += 1
-    let miss = std.bytes.eq(row.outcome, "expected_miss")
+    let miss = is_expected_miss(row)
     let failed = row.exit != 0 && !miss
     if failed { add_exit(mut s.cmds.rows[cmd.to_u64()].exits, row.exit) }
     if q.errors_only && !failed { return }
@@ -508,7 +516,9 @@ priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.s
             if q.only_selftest {
                 if selftest { add_row(mut s, row, q) }
             } else if !q.include_selftest && selftest {
-                s.total.selftest_excluded += 1
+                if !q.errors_only || is_failed_row(row) {
+                    s.total.selftest_excluded += 1
+                }
             } else {
                 add_row(mut s, row, q)
             }

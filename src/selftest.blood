@@ -23,10 +23,16 @@ priv fn is_selftest_cmd_bytes(raw: [u8]) -> bool {
         std.bytes.ends_with(raw, "-selftests")
 }
 
-// Strips one optional leading `.` and any `.blood-tmp-*` suffix added by TempDir.
+// Strips one optional leading `.` and any `.blood-tmp-*` wrapper added by TempDir.
 priv fn strip_blood_tmp(raw: [u8]) -> [u8] from { raw } {
     if raw.len() == 0 { return raw }
-    let base = if raw[0] == '.' { raw[1..] } else { raw }
+    let base = if std.bytes.starts_with(raw, ".blood-tmp-") {
+        raw[11..]
+    } else if raw[0] == '.' {
+        raw[1..]
+    } else {
+        raw
+    }
     let marker = std.bytes.find(base, 0, base.len(), ".blood-tmp-")
     base[0..marker]
 }
@@ -52,39 +58,47 @@ priv fn starts_with_token(raw: [u8], prefix: str) -> bool {
     std.bytes.starts_with(raw, prefix) && (raw.len() == prefix.len() || is_sep(raw[prefix.len()]))
 }
 
-priv fn contains_bytes(raw: [u8], needle: str) -> bool {
-    std.bytes.find(raw, 0, raw.len(), needle) < raw.len()
-}
+priv const FIXTURE_PREFIXES: [str; 51] = [
+    "btest-torture", "bbrain-torture", "bsynth-torture", "blint-torture",
+    "broute-torture", "bedit-torture", "bcomp-torture", "bgit-torture",
+    "bcode-torture", "bcloud-torture", "bprep-torture", "bprove-torture",
+    "bproxy-torture", "bsap-torture", "bssh-torture", "bssh_torture_",
+    "bsandbox-torture", "btelemetry-torture", "bjq-torture", "bdiff-torture",
+    "bmerge-torture", "bloodtools-torture",
+    "bbrain-qa", "bsynth-qa", "blint-qa", "broute-qa",
+    "bcode-qa", "bcloud-qa", "bprep-qa", "bprove-qa", "bproxy-qa", "bsap-qa",
+    "btest-unit-", "btest-seatbelt-", "btest-clone-",
+    "bbrain-test-", "bbrain-wal-storm-", "bbrain-mcp-hammer-",
+    "bsynth-test-", "bsynth-scan-buggy-", "bsynth-pr-buggy-", "bsynth-nw-e2e-",
+    "bsynth-fp-reg-", "bsynth-stale-fp-", "bsynth-nightwatch-",
+    "bcomp-mcp-test-", "bcomp-pack-test-",
+    "bssh_mux_test_", "bssh_stall_test_", "bssh_tmo_test_",
+    "bloodtools-selftest",
+]
 
-/// True for synthetic torture, mutation, QA or selftest fixture project names.
-/// Keeps real repositories and generic `--exclude-tmp` scratch dirs visible.
+/// True for known bloodtools synthetic torture, mutation or QA fixture names.
+/// Never matches generic `selftest-*`, `bsynth-release-*` or `tests/fixtures` names.
 pub fn is_selftest_project(name: str) -> bool { is_selftest_project_bytes(name) }
 
 priv fn is_selftest_project_bytes(raw: [u8]) -> bool {
     let base = strip_blood_tmp(raw)
     if base.len() == 0 { return false }
-    if has_token(base, "torture") || has_token(base, "selftest") || has_token(base, "selftests") ||
-        contains_bytes(base, "-torture") || contains_bytes(base, "_torture") ||
-        contains_bytes(base, "-selftest") || contains_bytes(base, "_selftest") {
-        return true
+    for prefix in FIXTURE_PREFIXES {
+        if std.bytes.starts_with(base, prefix) { return true }
     }
     starts_with_token(base, "btest-mutate") || starts_with_token(base, "btest-parity") ||
-        std.bytes.starts_with(base, "btest-unit-") || std.bytes.starts_with(base, "btest-seatbelt-") ||
-        std.bytes.starts_with(base, "btest-clone-") || std.bytes.starts_with(base, "bbrain-qa") ||
-        std.bytes.starts_with(base, "bbrain-test-") || std.bytes.starts_with(base, "bbrain-wal-storm-") ||
-        std.bytes.starts_with(base, "bbrain-mcp-hammer-") || std.bytes.starts_with(base, "bsynth-qa") ||
-        std.bytes.starts_with(base, "bsynth-test-") || std.bytes.starts_with(base, "bsynth-scan-") ||
-        std.bytes.starts_with(base, "bsynth-pr-") || std.bytes.starts_with(base, "bsynth-nw-") ||
-        std.bytes.starts_with(base, "bsynth-fp-") || std.bytes.starts_with(base, "bsynth-stale-") ||
-        std.bytes.starts_with(base, "bsynth-nightwatch-") ||
-        (std.bytes.starts_with(base, "bcode-") && has_token(base, "qa")) ||
-        starts_with_token(base, "bsap-parity") || std.bytes.starts_with(base, "bcomp-mcp-test-") ||
-        std.bytes.starts_with(base, "bcomp-pack-test-") || starts_with_token(base, "bedit-test") ||
-        starts_with_token(base, "bsandbox-test") || std.bytes.starts_with(base, "bssh_mux_test_") ||
-        std.bytes.starts_with(base, "bssh_stall_test_") || std.bytes.starts_with(base, "bssh_tmo_test_")
+        starts_with_token(base, "bsap-parity") || starts_with_token(base, "bedit-test") ||
+        starts_with_token(base, "bsandbox-test") ||
+        (std.bytes.starts_with(base, "bcode-") && has_token(base, "qa"))
 }
 
-priv fn temp_tail(raw: [u8]) -> Option<[u8]> from { raw } {
+priv fn trim_trailing_slashes(raw: [u8]) -> [u8] from { raw } {
+    let end = raw.len()
+    while end > 1 && raw[end - 1] == '/' { end -= 1 }
+    raw[0..end]
+}
+
+priv fn temp_tail(raw: [u8], tmpdir: [u8]) -> Option<[u8]> from { raw } {
     if std.bytes.starts_with(raw, "/tmp/") { return .Some(raw[5..]) }
     if std.bytes.starts_with(raw, "/private/tmp/") { return .Some(raw[13..]) }
     if std.bytes.starts_with(raw, "/var/tmp/") { return .Some(raw[9..]) }
@@ -93,41 +107,35 @@ priv fn temp_tail(raw: [u8]) -> Option<[u8]> from { raw } {
         let hit = std.bytes.find(raw, 0, raw.len(), "/T/")
         if hit < raw.len() { return .Some(raw[hit + 3..]) }
     }
+    let env_tmp = trim_trailing_slashes(tmpdir)
+    if env_tmp.len() >= 2 && env_tmp[0] == '/' && raw.len() > env_tmp.len() + 1 &&
+        std.bytes.starts_with(raw, env_tmp) && raw[env_tmp.len()] == '/' {
+        return .Some(raw[env_tmp.len() + 1..])
+    }
     .None
 }
 
-// Keep real versioned or branch worktrees such as `/tmp/bsynth-v0701` visible.
-priv fn is_worktree_slug(rest: [u8]) -> bool {
-    (rest.len() >= 2 && rest[0] == 'v' && is_digit(rest[1])) ||
-        std.bytes.eq(rest, "main") || std.bytes.starts_with(rest, "feat-") ||
-        std.bytes.starts_with(rest, "fix-") || std.bytes.starts_with(rest, "polish")
-}
+/// True when a working directory path sits inside a temporary directory under a
+/// known bloodtools synthetic torture or QA fixture directory (even when a nested
+/// git repo has a plain basename). Paths outside temp dirs never match.
+pub fn is_selftest_path(path: str) -> bool { is_selftest_path_with_tmpdir(path, "") }
 
-/// True when a working directory path sits inside a synthetic torture, QA or
-/// selftest fixture directory (even when a nested git repo has a plain basename).
-pub fn is_selftest_path(path: str) -> bool { is_selftest_path_bytes(path) }
-
-priv fn is_selftest_path_bytes(raw: [u8]) -> bool {
-    let pos = 0u64
-    while pos < raw.len() {
-        let slash = std.bytes.find_byte(raw, pos, raw.len(), '/')
-        let seg = raw[pos..slash]
-        if seg.len() > 0 && is_selftest_project_bytes(seg) { return true }
-        pos = if slash < raw.len() { slash + 1 } else { raw.len() }
-    }
-    if temp_tail(raw) is .Some(tail) {
+priv fn is_selftest_path_with_tmpdir(raw: [u8], tmpdir: [u8]) -> bool {
+    if temp_tail(raw, tmpdir) is .Some(tail) {
         let at = 0u64
         while at < tail.len() {
             let slash = std.bytes.find_byte(tail, at, tail.len(), '/')
-            let base = strip_blood_tmp(tail[at..slash])
-            if base.len() > 0 {
-                if std.bytes.starts_with(base, "bsynth-") && !is_worktree_slug(base[7..]) { return true }
-                if has_token(base, "fixture") || has_token(base, "fixtures") { return true }
-            }
+            let seg = tail[at..slash]
+            if seg.len() > 0 && is_selftest_project_bytes(seg) { return true }
             at = if slash < tail.len() { slash + 1 } else { tail.len() }
         }
     }
     false
+}
+
+priv fn is_selftest_cwd(cwd: [u8]) -> bool needs { std.sys.Env } {
+    let tmpdir = std.sys.Env.var("TMPDIR") ?? ""
+    is_selftest_path_with_tmpdir(cwd, tmpdir)
 }
 
 priv fn is_selftest_row(row: Row) -> bool {

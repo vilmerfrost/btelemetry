@@ -23,27 +23,35 @@ test "selftest classification covers torture, mutate, selftest and synthetic fix
 
     for proj in [
         "btest-torture-abc", "btest-tortureAb12Cd", ".btest-torture-.blood-tmp-1a-0",
+        ".blood-tmp-btest-torture-1",
         "btest-mutate-xyz", "btest-parity-1", "btest-unit-sb-1", "btest-seatbelt-1", "btest-clone-1",
         "bbrain-qa", "bbrain-qa1", "bbrain-qa-v2", "bbrain-torture-v20a-1", "bbrain-test-9",
         "bbrain-wal-storm-1", "bbrain-mcp-hammer-1",
-        "bsynth-qa1-handle-1", ".bsynth-qa1-handle-.blood-tmp-9f-0", "bsynth-torture-1",
+        "bsynth-qa", "bsynth-qa1-handle-1", ".bsynth-qa1-handle-.blood-tmp-9f-0", "bsynth-torture-1",
         "bsynth-scan-buggy-1", "bsynth-pr-buggy-1", "bsynth-nw-e2e-1", "bsynth-fp-reg-1",
         "bsynth-stale-fp-1", "bsynth-nightwatch-1", "bsynth-test-1",
+        "blint-torture-1", "blint-qa", "blint-qa1",
+        "broute-torture-1", "broute-qa", "broute-qa1",
+        "bedit-torture-1", "bcomp-torture-1", "bgit-torture-1",
         "bcloud-torture-1", ".bprep-torture.blood-tmp-1a-0", "bprove-torture", "bproxy-torture",
         "bsap-torture", "bsap-parity-1", "bssh_torture_1", "bcode-v280-qa-1",
         "bcomp-mcp-test-1", "bcomp-pack-test-1", "bedit-test-1", "bsandbox-test-1",
-        "my-selftest-1", "tool_selftest_2", "selftest-suite", "selftests",
+        "bloodtools-selftest-1",
     ] {
         assert is_selftest_project(proj)
     }
 
-    // Real user repos and generic --exclude-tmp scratch dirs MUST NOT be misclassified.
+    // Real user repos (including selftest-*, bsynth-release-*, fixtures) and generic
+    // --exclude-tmp scratch dirs MUST NOT be misclassified.
     for proj in [
         "", "btest", "bbrain", "bsynth", "bcode", "bgit", "blint", "btelemetry", "bloodtools",
-        "btelemetry-v0701", "bsynth-v0701", "btest-v0701", "bbrain-feat-search",
+        "selftest-demo", "my-selftest-1", "tool_selftest_2", "selftest-suite", "selftests",
+        "torture-demo", "my-torture-app", "fixtures", "tests",
+        "btelemetry-v0701", "bsynth-v0701", "bsynth-release-1", "bsynth-pr-42", "bsynth-dirty-123",
+        "btest-v0701", "bbrain-feat-search",
         "my-app", "demo", "qa", "qa-portal", "test-runner", "mutation-engine", "distortured",
         ".github", ".demo", "tmp.Ab12", ".tmp-probe", "bmerge-testcopy-x1", "amem-summary-9",
-        ".blint-branch.blood-tmp-abc", "probe.blood-tmp-123",
+        ".blint-branch.blood-tmp-abc", "probe.blood-tmp-123", ".blood-tmp-selftest-demo",
     ] {
         assert !is_selftest_project(proj)
     }
@@ -52,26 +60,58 @@ test "selftest classification covers torture, mutate, selftest and synthetic fix
         "/tmp/btest-torture-abc/repo",
         "/private/tmp/btest-torture-123/sub/app",
         "/tmp/.btest-torture-.blood-tmp-1a-0/repo",
+        "/tmp/.blood-tmp-btest-torture-1/repo",
         "/var/folders/ab/cd/T/.bprep-torture.blood-tmp-1a-0/ws",
+        "/var/folders/ab/cd/T/btest-torture-1/repo",
         "/tmp/bbrain-qa1/ws",
-        "/tmp/bsynth-dirty-123",
-        "/private/tmp/bsynth-exit-99/repo",
+        "/tmp/bsynth-torture-1/repo",
+        "/tmp/bsynth-qa1-handle-1/repo",
+        "/tmp/blint-torture-1/repo",
+        "/tmp/blint-qa1/repo",
+        "/tmp/broute-torture-1/repo",
+        "/tmp/broute-qa1/repo",
+        "/tmp/bedit-torture-1/repo",
+        "/tmp/bcomp-torture-1/repo",
+        "/tmp/bgit-torture-1/repo",
         "/tmp/bsynth-scan-buggy-1/repo",
-        "/tmp/mytool-fixture-1/repo",
-        "/var/tmp/demo-fixtures-2/app",
     ] {
         assert is_selftest_path(path)
     }
 
-    // Real workspaces, including non-fixture worktrees under /tmp, stay visible.
+    // Real workspaces, including non-fixture worktrees/tests under /tmp and any path
+    // outside a temp dir, MUST stay visible.
     for path in [
         "", "/", "/workspace/btest", "/workspace/bsynth", "/workspace/bbrain",
+        "/workspace/selftest-demo", "/workspace/btest-torture-1", "/workspace/bbrain-qa",
         "/workspace/bsynth-demo", "/workspace/my-fixtures", "/workspace/qa-portal",
+        "/Users/example/Projects/btest", "/Users/example/Projects/selftest-demo",
+        "/tmp/selftest-demo", "/tmp/bsynth-release-1", "/tmp/bsynth-v0701/tests/fixtures",
         "/tmp/btelemetry-v0701", "/tmp/bsynth-v0701", "/tmp/bsynth-main",
-        "/tmp/bsynth-feat-scan", "/tmp/bsynth-fix-race", "/tmp/my-real-repo",
-        "/var/folders/ab/cd/T/my-worktree",
+        "/tmp/bsynth-feat-scan", "/tmp/bsynth-fix-race", "/tmp/bsynth-dirty-123",
+        "/private/tmp/bsynth-exit-99/repo", "/tmp/mytool-fixture-1/repo",
+        "/var/tmp/demo-fixtures-2/app", "/tmp/my-real-repo",
+        "/var/folders/ab/cd/T/my-worktree", "/var/folders/ab/cd/T/selftest-demo",
     ] {
         assert !is_selftest_path(path)
+    }
+
+    // Custom $TMPDIR matches strict known fixture prefixes only under that exact root.
+    assert is_selftest_path_with_tmpdir("/var/custom-tmp/btest-torture-1/repo", "/var/custom-tmp")
+    assert is_selftest_path_with_tmpdir("/var/custom-tmp/.bsynth-qa.blood-tmp-1/repo", "/var/custom-tmp/")
+    assert !is_selftest_path_with_tmpdir("/var/custom-tmp/bsynth-release-1", "/var/custom-tmp")
+    assert !is_selftest_path_with_tmpdir("/var/custom-tmp/selftest-demo", "/var/custom-tmp")
+    assert !is_selftest_path_with_tmpdir("/var/custom-tmp2/btest-torture-1", "/var/custom-tmp")
+    assert !is_selftest_path_with_tmpdir("/workspace/btest-torture-1", "/")
+    assert !is_selftest_path_with_tmpdir("/workspace/btest-torture-1", "relative-tmp")
+
+    // Production project "selftest-demo" is NOT excluded by query_stats.
+    provide { std.sys.MemFs } {
+        let demo = event_line(make_event("bgit", "status", "selftest-demo", 100, 0))
+        let rel = event_line(make_event("bsynth", "scan", "bsynth-release-1", 101, 0))
+        let fix = event_line(make_event("btest", "run", "fixtures", 102, 0))
+        std.sys.write_text("log", "$demo$rel$fix")?
+        let stats = query_stats("log", StatsQuery {}, 200)
+        assert stats.total_calls == 3 && stats.selftest_excluded == 0
     }
 }
 
@@ -294,9 +334,31 @@ test "selftest interacts cleanly with errors_only, reset_tool and nested torture
         })
         std.sys.write_text(path, "$prod_ok$prod_err$self_ok$self_err")?
 
-        // errors_only excludes selftest failures and keeps prod error rate accurate (50%).
+        // Isolated errors_only checks: passing (exit == 0) and expected_miss selftest
+        // events MUST NOT increment selftest_excluded; failing (exit != 0) selftest MUST.
+        let pass_only_path = tmp.join("pass_only")?
+        let self_miss = event_line(TelemetryEvent {
+            ts: 104, tool: "bgit", cmd: "config", project: "my-app",
+            us: 50, rss_kb: 1024, out_bytes: 0, est_tokens: 0, exit: 1,
+            outcome: "expected_miss", selftest: .Some(true),
+        })
+        std.sys.write_text(pass_only_path, "$self_ok$self_miss")?
+        let err_pass = query_stats(pass_only_path, StatsQuery { errors_only: true }, 200)
+        assert err_pass.total_calls == 0 && err_pass.total_errors == 0 && err_pass.selftest_excluded == 0
+        let err_pass_inc = query_stats(pass_only_path, StatsQuery { errors_only: true, include_selftest: true }, 200)
+        assert err_pass_inc.total_calls == 0 && err_pass_inc.selftest_excluded == 0
+
+        let fail_only_path = tmp.join("fail_only")?
+        std.sys.write_text(fail_only_path, self_err)?
+        let err_fail = query_stats(fail_only_path, StatsQuery { errors_only: true }, 200)
+        assert err_fail.total_calls == 0 && err_fail.total_errors == 0 && err_fail.selftest_excluded == 1
+        let err_fail_inc = query_stats(fail_only_path, StatsQuery { errors_only: true, include_selftest: true }, 200)
+        assert err_fail_inc.total_calls == 1 && err_fail_inc.total_errors == 1 && err_fail_inc.selftest_excluded == 0
+
+        // Combined log: errors_only excludes only failing selftest events (selftest_excluded == 1)
+        // and keeps prod error rate accurate (50%).
         let err_prod = query_stats(path, StatsQuery { errors_only: true }, 200)
-        assert err_prod.total_calls == 1 && err_prod.total_errors == 1 && err_prod.selftest_excluded == 2
+        assert err_prod.total_calls == 1 && err_prod.total_errors == 1 && err_prod.selftest_excluded == 1
         assert err_prod.by_error.len() == 1 && err_prod.by_error[0].error_rate_pct == 50.0
         let err_all = query_stats(path, StatsQuery { errors_only: true, include_selftest: true }, 200)
         assert err_all.total_calls == 2 && err_all.total_errors == 2 && err_all.selftest_excluded == 0
