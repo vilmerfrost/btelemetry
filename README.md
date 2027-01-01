@@ -1,6 +1,6 @@
 # btelemetry 0.4.0
 
-Local CLI telemetry for Blood 0.0.28 on macOS arm64 and Linux x86_64.
+Local CLI telemetry for Blood 0.0.30 on macOS arm64 and Linux x86_64.
 The library uses Blood and one C11 shim for peak RSS. It needs no daemon,
 network access or external libraries.
 

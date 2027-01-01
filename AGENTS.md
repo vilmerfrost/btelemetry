@@ -1,7 +1,7 @@
 # Working on btelemetry 0.4.0
 
 Read the README first. Run `blood guide`, `blood guide std`, `blood guide packages`,
-`blood guide ffi` and `blood guide list` using Blood 0.0.28. Inspect affected
+`blood guide ffi` and `blood guide list` using Blood 0.0.30. Inspect affected
 symbols with `blood show` and check `blood map --hotspots`.
 
 - Keep functions at most 450 lines. Keep host providers in tests. Consumers
