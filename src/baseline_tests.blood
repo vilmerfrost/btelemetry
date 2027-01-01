@@ -1,0 +1,227 @@
+namespace btelemetry
+
+// A stable command: the same mean with up to 20 percent noise either way.
+priv fn steady(mut state: u64, tool: str, cmd: str, ts: i64) -> TelemetryEvent {
+    let e = event(tool, cmd, ts)
+    e.us = 80000 + next_random(mut state) % 40000
+    e.rss_kb = 8000 + next_random(mut state) % 2000
+    e.est_tokens = 400 + next_random(mut state) % 200
+    e.out_bytes = e.est_tokens * 4
+    move e
+}
+
+priv fn steady_run(mut state: u64, n: u64, from: i64) -> Vec<TelemetryEvent> {
+    [steady(mut state, "bgit", "status", from + i.to_i64()) for i in 0..n]
+}
+
+priv fn metrics(found: Vec<PulseAnomaly>) -> Vec<str> { [a.metric.clone() for a in found] }
+
+priv fn near(a: f64, b: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= 1.0e-9 * std.num.max(1.0, std.num.max(a, b))
+}
+
+test "running moments equal the direct mean and variance" (seed: u64) {
+    let state = seed * 31337 + 5
+    let m = Moments {}
+    let xs = Vec.new<f64>()
+    for i in 1u64..=ROLLING {
+        let x = (next_random(mut state) % 1000000).to_f64()
+        xs.push(x)
+        add_sample(mut m, x, i)
+        if i % 97 != 0 && i > 3 { continue }
+        let sum = 0.0
+        for v in xs { sum = sum + v }
+        let mean = sum / i.to_f64()
+        let squares = 0.0
+        for v in xs { squares = squares + (v - mean) * (v - mean) }
+        assert near(m.mean, mean) && near(m.variance, squares / i.to_f64())
+    }
+    // Past the rolling size old samples fade, so a lasting change becomes normal.
+    for i in 0u64..5000 { add_sample(mut m, 7.0, ROLLING + 1 + i) }
+    assert m.mean > 6.9 && m.mean < 50.0
+}
+
+test "a stable series never alarms" (seed: u64) {
+    let state = seed * 65537 + 9
+    let b = PulseBaseline {}
+    for n in [20u64, 30, 200, 600] {
+        fold_baseline(mut b, steady_run(mut state, n, 1))
+        for size in [1u64, 2, 5, 50] {
+            for _ in 0..50 { assert anomalies_of(b, steady_run(mut state, size, 9000)).is_empty() }
+        }
+    }
+    // No noise at all, and a small change inside the floor.
+    let flat = PulseBaseline {}
+    fold_baseline(mut flat, [event("bgit", "log", 5) for _ in 0u64..100])
+    let e = event("bgit", "log", 6)
+    e.us = 1500
+    assert anomalies_of(flat, [move e]).is_empty()
+}
+
+test "each kind of regression is found once with its cause" (seed: u64) {
+    let state = seed * 2029 + 1
+    let b = PulseBaseline {}
+    fold_baseline(mut b, steady_run(mut state, 200, 1))
+
+    let slow = steady_run(mut state, 5, 900)
+    for e in mut slow { e.us = e.us * 3 }
+    let found = anomalies_of(b, slow)
+    assert metrics(found) == ["elapsed_us"] && found[0].tool == "bgit" && found[0].cmd == "status" && found[0].calls == 5
+    assert found[0].z > 6.0 && found[0].severity == "critical" && found[0].baseline_calls == 200
+    assert found[0].observed > 2.0 * found[0].baseline && found[0].hint.contains("its own time grew")
+    // Faster is not a regression.
+    for e in mut slow { e.us = 10 }
+    assert anomalies_of(b, slow).is_empty()
+
+    let cold = steady_run(mut state, 4, 900)
+    for e in mut cold { e.us = e.us * 4; e.cache_state = "cold" }
+    assert anomalies_of(b, cold)[0].hint.contains("cold cache calls rose from 0% to 100%")
+
+    let fat = steady_run(mut state, 4, 900)
+    for e in mut fat { e.rss_kb = e.rss_kb * 5; e.est_tokens = e.est_tokens * 9 }
+    let grown = metrics(anomalies_of(b, fat))
+    grown.sort()
+    assert grown == ["est_tokens", "peak_rss_kb"]
+
+    let back = steady_run(mut state, 10, 900)
+    for i in 0..10 { if i % 2 == 0 { back[i].outcome = "fallback" } }
+    assert metrics(anomalies_of(b, back)) == ["fallback_rate"]
+}
+
+test "error rates need several failures and ignore expected misses" {
+    let state = 77u64
+    let b = PulseBaseline {}
+    fold_baseline(mut b, steady_run(mut state, 100, 1))
+    for (bad, alarm) in [(1u64, false), (2, false), (3, true), (20, true)] {
+        let run = steady_run(mut state, 20, 900)
+        for i in 0..bad { run[i].exit = if i == 0 { 1 } else { 128 } }
+        let found = anomalies_of(b, run)
+        assert found.is_empty() == !alarm
+        if alarm { assert found[0].metric == "error_rate" && found[0].hint == "most failures exit with 128" }
+        for i in 0..bad { run[i].exit = 1; run[i].outcome = "expected_miss" }
+        assert anomalies_of(b, run).is_empty()
+    }
+    // A command that always fails is normal when it fails again.
+    let broken = PulseBaseline {}
+    let failing = steady_run(mut state, 100, 1)
+    for e in mut failing { e.exit = 1 }
+    fold_baseline(mut broken, failing)
+    assert anomalies_of(broken, failing).is_empty()
+}
+
+test "the hint names the child that the slowest call waited for" {
+    let state = 5u64
+    let b = PulseBaseline {}
+    fold_baseline(mut b, steady_run(mut state, 50, 1))
+    let outer = call("bgit", "status", 900000, 1, 0)
+    outer.est_tokens = 500
+    outer.rss_kb = 9000
+    let found = anomalies_of(b, [call("bcode", "search", 810000, 2, 1), call("bcode", "read", 20, 3, 1), move outer])
+    assert found.len() == 1 && found[0].hint == "the slowest call waited on bcode search (90%)"
+}
+
+test "one spike does not hide the next one and short histories stay quiet" {
+    let state = 3u64
+    let b = PulseBaseline {}
+    fold_baseline(mut b, steady_run(mut state, 19, 1))
+    let spike = steady(mut state, "bgit", "status", 50)
+    spike.us = 90000000
+    assert anomalies_of(b, [spike.clone()]).is_empty()
+    fold_baseline(mut b, steady_run(mut state, 40, 20))
+    for _ in 0u64..3 {
+        assert metrics(anomalies_of(b, [spike.clone()])) == ["elapsed_us"]
+        fold_baseline(mut b, [spike.clone()])
+    }
+    assert b.entries[0].elapsed_us.mean < 200000.0
+}
+
+test "updates count each record once across rotation and keep the file private" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("telemetry.jsonl")?
+        let state = 21u64
+        let text = ""
+        let events = steady_run(mut state, 100, 1)
+        for i in 0..60 { put(mut text, events[i]) }
+        let hidden = event("btest", "torture-check", 5)
+        put(mut text, hidden)
+        std.sys.write_text(path, text)?
+        let file = tmp.join("telemetry.baseline.json")?
+        assert baseline_path(path) == file && baseline_path("") == "" && baseline_path("events") == "events.baseline.json"
+
+        let b = update_baseline(path, 40)
+        assert b.cursor_ts == 40 && b.entries.len() == 1 && b.entries[0].calls == 40
+        assert (std.sys.Fs.stat(file)?.mode & 4095u16) == 384u16
+        assert update_baseline(path, 40).entries[0].calls == 40 && update_baseline(path, 10).entries[0].calls == 40
+        assert update_baseline(path, 60).entries[0].calls == 60
+        // The log rotates, and the same records are now in the backup.
+        std.sys.Fs.rename(path, "$path.1")?
+        text = ""
+        for i in 60..100 { put(mut text, events[i]) }
+        std.sys.write_text(path, text)?
+        let after = update_baseline(path, 100)
+        assert after.entries[0].calls == 100 && after.cursor_ts == 100
+        // In steps or at once, the result is the same.
+        let whole = PulseBaseline {}
+        fold_baseline(mut whole, events)
+        assert near(whole.entries[0].elapsed_us.mean, after.entries[0].elapsed_us.mean)
+        assert near(whole.entries[0].elapsed_us.variance, after.entries[0].elapsed_us.variance)
+        assert std.json.encode(load_baseline(path)) == std.json.encode(after)
+        assert std.sys.Fs.list(tmp.path())?.len() == 3
+
+        reset_tool(path, "bcode")?
+        assert std.sys.Fs.exists(file)?
+        reset_before(path, 50)?
+        assert !std.sys.Fs.exists(file)? && update_baseline(path, 100).entries[0].calls == 51
+        reset_log(path)?
+        assert !std.sys.Fs.exists(file)? && std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "a bad baseline file is rebuilt and a linked one is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("log")?
+        let file = baseline_path(path)
+        let state = 8u64
+        let text = ""
+        for e in steady_run(mut state, 30, 1) { put(mut text, e) }
+        std.sys.write_text(path, text)?
+        for bad in ["", "{", "[]", "å", r#"{"version":2,"cursor_ts":99,"entries":[]}"#,
+            r#"{"version":1,"cursor_ts":99,"entries":[{"tool":"/x","cmd":"","calls":1}]}"#,
+            r#"{"version":1,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1,"elapsed_us":{"mean":-5.0,"variance":0.0}}]}"#] {
+            std.sys.Fs.write(file, std.bytes.of_str(bad))?
+            assert update_baseline(path, 30).entries[0].calls == 30
+            assert load_baseline(path).cursor_ts == 30
+        }
+        std.sys.Fs.remove(file)?
+        let target = tmp.join("original")?
+        std.sys.write_text(target, "keep")?
+        std.sys.Fs.symlink(target, file)?
+        assert update_baseline(path, 30).entries[0].calls == 30
+        assert std.sys.Fs.read_text(target)? == "keep" && std.sys.Fs.lstat(file)?.kind is .Symlink
+        assert update_baseline(tmp.join("missing")?, 30).entries.is_empty()
+    }
+}
+
+test "detection compares the last window with everything before it" {
+    provide { std.sys.MemFs } {
+        let state = 4u64
+        let text = ""
+        for e in steady_run(mut state, 100, 1) { put(mut text, e) }
+        let recent = steady_run(mut state, 5, 200)
+        for e in mut recent { e.us = e.us * 5; put(mut text, e) }
+        // A clock that ran ahead must not stop later updates.
+        put(mut text, event("bgit", "status", 999999))
+        std.sys.write_text("log", text)?
+        let found = detect_anomalies("log", 60, 210)
+        assert metrics(found) == ["elapsed_us"] && found[0].calls == 5 && found[0].baseline_calls == 100
+        assert load_baseline("log").cursor_ts == 100
+        assert std.json.encode(found) == std.json.encode(detect_anomalies("log", 60, 210))
+        assert detect_anomalies("log", 60, 5000).is_empty() && detect_anomalies("", 60, 210).is_empty()
+        assert load_baseline("log").cursor_ts == 204
+    }
+}

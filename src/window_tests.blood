@@ -1,0 +1,133 @@
+namespace btelemetry
+
+test "the 99th percentile matches a full sort in every breakdown" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let state = seed * 911 + 7
+        for n in [1u64, 2, 19, 99, 100, 101, 700] {
+            let log = ""
+            let times = Vec.new<u64>()
+            for _ in 0..n {
+                let e = event("bgit", "log", 5)
+                e.us = next_random(mut state) % 100000
+                times.push(e.us)
+                put(mut log, e)
+            }
+            std.sys.write_text("log", log)?
+            times.sort()
+            let want = times[n - 1 - n / 100]
+            let s = query_stats("log", StatsQuery {}, 10)
+            assert s.by_tool[0].p99_us == want && s.by_cmd[0].p99_us == want && s.by_project[0].p99_us == want
+            assert s.by_model[0].p99_us == want && s.by_worktree[0].p99_us == want && s.by_day[0].p99_us == want
+            assert s.by_outcome[0].p99_us == want
+            assert s.by_tool[0].p95_us == times[n - 1 - n / 20] && s.by_tool[0].p50_us == times[(n - 1) / 2]
+        }
+    }
+}
+
+test "worktrees and command measures reconcile with the totals" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        for (worktree, cmd, us, exit) in [("wt-a", "log", 10u64, 0u8), ("wt-a", "log", 30, 1), ("wt-b", "show", 20, 0), ("", "log", 40, 0)] {
+            let e = event("bgit", cmd, 5)
+            e.worktree = worktree.clone()
+            e.us = us
+            e.rss_kb = us * 100
+            e.exit = exit
+            put(mut log, e)
+        }
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 10)
+        assert [(w.name.clone(), w.calls, w.errors) for w in s.by_worktree] == [("wt-a", 2u64, 1u64), ("", 1, 0), ("wt-b", 1, 0)]
+        assert sum_attr(s.by_worktree) == s.total_calls && s.by_worktree[0].total_us == 40
+        let c = s.by_cmd[0]
+        assert c.cmd == "log" && c.max_rss_kb == 4000 && c.p50_rss_kb == 3000 && c.total_est_tokens == 6 && c.total_out_bytes == 24
+        assert query_stats("log", StatsQuery { top_n: 1 }, 10).by_worktree.len() == 1
+        // Summaries saved by an older version still decode.
+        let old = std.json.encode(s).replace(",\"p99_us\":30", "").replace(",\"p99_us\":40", "").replace(",\"p99_us\":20", "")
+        assert std.json.decode<StatsSummary>(old)?.by_cmd[0].p99_us == 0
+    }
+}
+
+test "a fallback counts for the command that it replaced" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        let attempt = event("bgit", "status", 50)
+        attempt.exit = 2
+        attempt.out_bytes = 0
+        put(mut log, attempt)
+        put(mut log, event("bshim", "git-fallback:status", 50))
+        put(mut log, event("bgit", "status", 60))
+        let labeled = event("bgit", "status", 61)
+        labeled.outcome = "fallback"
+        put(mut log, labeled)
+        std.sys.write_text("log", log)?
+        let s = query_stats("log", StatsQuery {}, 100)
+        assert s.by_cmd[0].cmd == "status" && s.by_cmd[0].calls == 3 && s.by_cmd[0].fallbacks == 2
+        assert s.by_cmd[1].cmd == "git-fallback:status" && s.by_cmd[1].fallbacks == 1
+    }
+}
+
+priv fn put_many(mut log: str, e: TelemetryEvent, n: u64) { for _ in 0..n { put(mut log, e) } }
+
+test "window comparison flags each measure and stays quiet on equal windows" {
+    provide { std.sys.MemFs } {
+        let log = ""
+        // Seconds 0 to 99 are the baseline and 100 to 199 the current window.
+        for (cmd, field) in [("same", 0u64), ("slow", 1), ("large", 2), ("failing", 3), ("chatty", 4), ("stock", 5)] {
+            let e = event("bgit", cmd, 10)
+            e.us = 20000
+            e.rss_kb = 10000
+            e.est_tokens = 100
+            put_many(mut log, e, 10)
+            e.ts = 110
+            match field { 1 => e.us = 40000, 2 => e.rss_kb = 20000, 3 => e.exit = 1, 4 => e.est_tokens = 300, 5 => e.outcome = "fallback", _ => {} }
+            put_many(mut log, e, 10)
+        }
+        let few = event("bgit", "rare", 10)
+        put_many(mut log, few, 4)
+        few.ts = 110
+        few.us = 9000000
+        put_many(mut log, few, 4)
+        // A tiny command may double without a breach.
+        let tiny = event("bjq", "query", 10)
+        put_many(mut log, tiny, 10)
+        tiny.ts = 110
+        tiny.us = 300
+        put_many(mut log, tiny, 10)
+        put_many(mut log, event("bcode", "gone", 10), 10)
+        put_many(mut log, event("bcode", "new", 110), 10)
+        std.sys.write_text("log", log)?
+        let before = StatsQuery { until_ts: .Some(99) }
+        let after = StatsQuery { since_ts: .Some(100), until_ts: .Some(199) }
+        let d = compare_windows_at("log", before, after, DeltaLimits {}, 1000)
+        assert d.breaches == 5 && d.baseline_calls == 84 && d.current_calls == 84
+        let flags = Map.new<str, str>()
+        for r in d.by_cmd {
+            let text = ""
+            for (name, m) in [("p50", r.p50_us), ("p95", r.p95_us), ("p99", r.p99_us), ("rss", r.p50_rss_kb), ("err", r.error_rate_pct), ("tok", r.tokens_per_call), ("fb", r.fallback_rate_pct)] {
+                if m.breach { text.push("$name ") }
+            }
+            assert r.breached == !text.is_empty()
+            flags.insert(r.cmd.clone(), move text)
+        }
+        for (cmd, want) in [("same", ""), ("slow", "p50 p95 "), ("large", "rss "), ("failing", "err "), ("chatty", "tok "), ("stock", "fb "),
+            ("rare", ""), ("query", ""), ("gone", ""), ("new", "")] {
+            assert flags.get(cmd)? == want
+        }
+        assert d.by_cmd[0].breached && d.by_cmd[0].baseline_calls == 10
+        let Option.Some(at) = d.by_cmd.find_index({ r => r.cmd == "slow" }) else { assert false; return }
+        assert d.by_cmd[at].p50_us.change == 20000.0 && d.by_cmd[at].p50_us.change_pct == .Some(100.0)
+        assert d.by_tool.len() == 3 && d.by_tool[0].tool == "bgit" && d.by_tool[0].cmd.is_empty()
+        // The same window twice has no change at all.
+        let same = compare_windows_at("log", before, before, DeltaLimits {}, 1000)
+        assert same.breaches == 0
+        for r in same.by_cmd { assert r.p99_us.change == 0.0 && r.tokens_per_call.change == 0.0 }
+        // A row limit shortens the answer and not the comparison.
+        let short = compare_windows_at("log", before, StatsQuery { since_ts: .Some(100), until_ts: .Some(199), top_n: 2 }, DeltaLimits {}, 1000)
+        assert short.breaches == 5 && short.by_cmd.len() == 2 && short.by_cmd[1].breached
+        assert compare_windows_at("log", before, after, DeltaLimits { min_calls: 4 }, 1000).breaches == 6
+        let back = std.json.decode<WindowDelta>(std.json.encode(d))?
+        assert back.by_cmd.len() == d.by_cmd.len() && back.breaches == 5
+        provide { std.sys.Clock.Fixed } { assert compare_windows("log", before, after).breaches == 5 }
+    }
+}

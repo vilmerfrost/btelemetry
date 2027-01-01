@@ -41,6 +41,10 @@ pub struct ToolStats {
     pub max_rss_kb: u64 = 0,
     pub total_out_bytes: u64 = 0,
     pub total_est_tokens: u64 = 0,
+    pub p99_us: u64 = 0,
+    /// Calls that ended in a stock tool: the shims' own rows, the Blood attempts that they
+    /// retried, and calls with outcome `fallback`.
+    pub fallbacks: u64 = 0,
 }
 
 @derive(std.Json)
@@ -52,6 +56,13 @@ pub struct CmdStats {
     pub total_us: u64,
     pub p50_us: u64,
     pub p95_us: u64,
+    pub p99_us: u64 = 0,
+    pub p50_rss_kb: u64 = 0,
+    pub max_rss_kb: u64 = 0,
+    pub total_out_bytes: u64 = 0,
+    pub total_est_tokens: u64 = 0,
+    /// See `ToolStats.fallbacks`.
+    pub fallbacks: u64 = 0,
 }
 
 @derive(Copy, std.Json)
@@ -72,7 +83,7 @@ pub struct ErrorStats {
 @derive(std.Json)
 pub struct FailureCount { pub tool: str, pub cmd: str, pub exit: u8, pub calls: u64 }
 
-/// One model, account, provider, or session. The empty name holds calls without attribution.
+/// One model, account, provider, session, or worktree. The empty name holds calls without attribution.
 @derive(std.Json)
 pub struct AttributionStats {
     pub name: str,
@@ -91,6 +102,7 @@ pub struct AttributionStats {
     /// `.None` without shim traffic or when filtering on tool, kind, outcome,
     /// cache state or errors, which can hide one side of the ratio.
     pub shim_hit_rate_pct: Option<f64>,
+    pub p99_us: u64 = 0,
 }
 
 /// One UTC calendar day (`YYYY-MM-DD`) in chronological order.
@@ -110,6 +122,7 @@ pub struct DayStats {
     pub shim_blood_calls: u64,
     pub shim_fallbacks: u64,
     pub shim_hit_rate_pct: Option<f64>,
+    pub p99_us: u64 = 0,
 }
 
 /// Calls grouped by effective outcome, including explicitly recorded lookup misses.
@@ -121,6 +134,7 @@ pub struct OutcomeStats {
     pub total_us: u64,
     pub p50_us: u64,
     pub p95_us: u64,
+    pub p99_us: u64 = 0,
 }
 
 /// One identified chain. Durations sum the calls, including any overlapping time.
@@ -160,6 +174,7 @@ pub struct StatsSummary {
     pub sla_threshold_ms: u64 = 1000,
     pub window_since_ts: Option<i64> = .None,
     pub window_until_ts: i64 = 0,
+    pub by_worktree: Vec<AttributionStats> = [],
 }
 
 /// Filters intersect. An empty string, zero or `.None` selects everything.
@@ -216,8 +231,8 @@ priv enum Route { Other, Blood, Fallback, Retried }
 priv struct Sample {
     us: u64, rss_kb: u64,
     tool: u32, project: u32, cmd: u32, model: u32, account: u32,
-    provider: u32, session: u32, day: u32, outcome: u32,
-    route: Route,
+    provider: u32, session: u32, worktree: u32, day: u32, outcome: u32,
+    route: Route, fell_back: bool,
 }
 
 priv struct Tally {
@@ -282,6 +297,7 @@ priv struct Scan {
     accounts: Groups = Groups {},
     providers: Groups = Groups {},
     sessions: Groups = Groups {},
+    worktrees: Groups = Groups {},
     outcomes: Groups = Groups {},
     traces: Map<Vec<u8>, ()> = Map.new(),
     trace_tools: Set<(u64, u32)> = Set.new(),
@@ -469,6 +485,7 @@ priv fn add_row(mut s: Scan, row: Row, q: StatsQuery) {
     let account = row_of(mut s.accounts, row.account)
     let provider = row_of(mut s.providers, row.provider)
     let session = row_of(mut s.sessions, row.session)
+    let worktree = row_of(mut s.worktrees, row.worktree)
     let day = day_row_of(mut s, row.ts)
     let outcome = row_of(mut s.outcomes, effective_outcome(row))
     add_trace(mut s, row, tool, failed, miss)
@@ -485,11 +502,13 @@ priv fn add_row(mut s: Scan, row: Row, q: StatsQuery) {
     add_call(mut s.accounts.rows[account.to_u64()], row, failed)
     add_call(mut s.providers.rows[provider.to_u64()], row, failed)
     add_call(mut s.sessions.rows[session.to_u64()], row, failed)
+    add_call(mut s.worktrees.rows[worktree.to_u64()], row, failed)
     add_call(mut s.day_rows[day.to_u64()], row, failed)
     add_call(mut s.outcomes.rows[outcome.to_u64()], row, failed)
     s.samples.push(Sample {
         us: row.us, rss_kb: row.rss_kb, tool, project, cmd, model, account,
-        provider, session, day, outcome, route,
+        provider, session, worktree, day, outcome, route,
+        fell_back: std.bytes.eq(row.outcome, "fallback"),
     })
     s.total.total_calls += 1
     if failed { s.total.total_errors += 1 }
@@ -501,16 +520,8 @@ priv fn add_row(mut s: Scan, row: Row, q: StatsQuery) {
 priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.sys.Fs } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(path, LOG_CAP + 65536) ?? return
     s.total.log_bytes += data.len()
-    let pos = 0u64
-    while pos < data.len() {
-        let end = std.bytes.find_byte(data, pos, data.len(), 10)
-        let raw = data.view_range(pos, end)
-        pos = end + 1
-        let plain = ""
-        let row = read_row(raw, mut plain) ?? {
-            s.total.malformed_lines += 1
-            continue
-        }
+    let malformed = 0u64
+    each_row(data, mut malformed) { row =>
         if selected(row, w, q) {
             let selftest = is_selftest_row(row)
             if q.only_selftest {
@@ -524,13 +535,14 @@ priv fn read_log(path: str, w: Window, q: StatsQuery, mut s: Scan) needs { std.s
             }
         }
     }
+    s.total.malformed_lines += malformed
 }
 
 priv fn name_at(g: Groups, i: u64) -> str {
     std.text.from_utf8_slice(g.index.keys_view()[i]) ?? ""
 }
 
-priv fn tool_rows(g: Groups, times: Vec<Ranks>, rss: Vec<Ranks>, top_n: u64) -> Vec<ToolStats> {
+priv fn tool_rows(g: Groups, times: Vec<Ranks>, rss: Vec<Ranks>, fallbacks: Vec<u64>, top_n: u64) -> Vec<ToolStats> {
     let out = Vec.with_capacity<ToolStats>(g.rows.len())
     for i in 0..g.rows.len() {
         let t = g.rows[i]
@@ -541,6 +553,7 @@ priv fn tool_rows(g: Groups, times: Vec<Ranks>, rss: Vec<Ranks>, top_n: u64) -> 
             name: name_at(g, i), calls: t.calls, errors: t.errors, total_us: t.total_us,
             p50_us: times[i].p50, p95_us: times[i].p95, p50_rss_kb: rss[i].p50, max_rss_kb: t.max_rss_kb,
             total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens,
+            p99_us: times[i].p99, fallbacks: fallbacks[i],
         })
     }
     // Without a limit these two keep the first-seen order of version 0.1.0.
@@ -571,7 +584,7 @@ priv fn split_cmd(g: Groups, i: u64) -> (str, str) {
     (move tool, move cmd)
 }
 
-priv fn cmd_rows(mut total: StatsSummary, g: Groups, times: Vec<Ranks>, top_n: u64) {
+priv fn cmd_rows(mut total: StatsSummary, g: Groups, times: Vec<Ranks>, rss: Vec<Ranks>, fallbacks: Vec<u64>, top_n: u64) {
     for i in 0..g.rows.len() {
         let t = g.rows[i]
         let (tool, cmd) = split_cmd(g, i)
@@ -591,7 +604,9 @@ priv fn cmd_rows(mut total: StatsSummary, g: Groups, times: Vec<Ranks>, top_n: u
         if t.calls > 0 {
             total.by_cmd.push(CmdStats {
                 tool: move tool, cmd: move cmd, calls: t.calls, errors: t.errors,
-                total_us: t.total_us, p50_us: times[i].p50, p95_us: times[i].p95,
+                total_us: t.total_us, p50_us: times[i].p50, p95_us: times[i].p95, p99_us: times[i].p99,
+                p50_rss_kb: rss[i].p50, max_rss_kb: t.max_rss_kb,
+                total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens, fallbacks: fallbacks[i],
             })
         }
     }
@@ -616,6 +631,15 @@ priv fn shim_counts(len: u64, samples: Vec<Sample>, id: |Sample| -> u32) -> (Vec
     (move blood, move fallbacks)
 }
 
+// Unlike the hit rate, this also counts the Blood attempt that the fallback replaced.
+priv fn fallback_counts(len: u64, samples: Vec<Sample>, id: |Sample| -> u32) -> Vec<u64> {
+    let out = Vec.filled<u64>(len, 0)
+    for s in samples {
+        if s.fell_back || s.route is .Fallback | .Retried { out[id(s).to_u64()] += 1 }
+    }
+    move out
+}
+
 priv fn is_shim_rated(q: StatsQuery) -> bool {
     q.tool.is_empty() && q.kind.is_empty() && q.outcome.is_empty() && !q.errors_only && !q.cold_only && !q.warm_only
 }
@@ -636,6 +660,7 @@ priv fn attribution_rows(g: Groups, times: Vec<Ranks>, samples: Vec<Sample>, id:
             total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens,
             shim_blood_calls: blood[i], shim_fallbacks: fallbacks[i],
             shim_hit_rate_pct: if rated && shims > 0 { .Some(percent(blood[i], shims)) } else { .None },
+            p99_us: times[i].p99,
         })
     }
     out.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.name.cmp(b.name)]))
@@ -664,6 +689,7 @@ priv fn day_stats_rows(keys: Vec<i64>, rows: Vec<Tally>, times: Vec<Ranks>, samp
             total_out_bytes: t.out_bytes, total_est_tokens: t.est_tokens,
             shim_blood_calls: blood[i], shim_fallbacks: fallbacks[i],
             shim_hit_rate_pct: if rated && shims > 0 { .Some(percent(blood[i], shims)) } else { .None },
+            p99_us: times[i].p99,
         })
     }
     move out
@@ -675,7 +701,7 @@ priv fn outcome_stats_rows(g: Groups, times: Vec<Ranks>, total_calls: u64, top_n
         let t = g.rows[i]
         out.push(OutcomeStats {
             outcome: name_at(g, i), calls: t.calls, share_pct: percent(t.calls, total_calls),
-            total_us: t.total_us, p50_us: times[i].p50, p95_us: times[i].p95,
+            total_us: t.total_us, p50_us: times[i].p50, p95_us: times[i].p95, p99_us: times[i].p99,
         })
     }
     out.sort_by(|a, b| first_of([b.calls.cmp(a.calls), a.outcome.cmp(b.outcome)]))
@@ -714,12 +740,16 @@ pub fn query_stats(path: str, query: StatsQuery, now_ts: i64) -> StatsSummary ne
     }
     let times = rank_groups(s.samples, s.tools.rows, mut buf, |x| x.tool, |x| x.us)
     let rss = rank_groups(s.samples, s.tools.rows, mut buf, |x| x.tool, |x| x.rss_kb)
-    total.by_tool = tool_rows(s.tools, times, rss, query.top_n)
+    let fallbacks = fallback_counts(s.tools.rows.len(), s.samples, |x| x.tool)
+    total.by_tool = tool_rows(s.tools, times, rss, fallbacks, query.top_n)
     times = rank_groups(s.samples, s.projects.rows, mut buf, |x| x.project, |x| x.us)
     rss = rank_groups(s.samples, s.projects.rows, mut buf, |x| x.project, |x| x.rss_kb)
-    total.by_project = tool_rows(s.projects, times, rss, query.top_n)
+    fallbacks = fallback_counts(s.projects.rows.len(), s.samples, |x| x.project)
+    total.by_project = tool_rows(s.projects, times, rss, fallbacks, query.top_n)
     times = rank_groups(s.samples, s.cmds.rows, mut buf, |x| x.cmd, |x| x.us)
-    cmd_rows(mut total, s.cmds, times, query.top_n)
+    rss = rank_groups(s.samples, s.cmds.rows, mut buf, |x| x.cmd, |x| x.rss_kb)
+    fallbacks = fallback_counts(s.cmds.rows.len(), s.samples, |x| x.cmd)
+    cmd_rows(mut total, s.cmds, times, rss, fallbacks, query.top_n)
     times = rank_groups(s.samples, s.models.rows, mut buf, |x| x.model, |x| x.us)
     total.by_model = attribution_rows(s.models, times, s.samples, |x| x.model, query)
     times = rank_groups(s.samples, s.accounts.rows, mut buf, |x| x.account, |x| x.us)
@@ -728,11 +758,170 @@ pub fn query_stats(path: str, query: StatsQuery, now_ts: i64) -> StatsSummary ne
     total.by_provider = attribution_rows(s.providers, times, s.samples, |x| x.provider, query)
     times = rank_groups(s.samples, s.sessions.rows, mut buf, |x| x.session, |x| x.us)
     total.by_session = attribution_rows(s.sessions, times, s.samples, |x| x.session, query)
+    times = rank_groups(s.samples, s.worktrees.rows, mut buf, |x| x.worktree, |x| x.us)
+    total.by_worktree = attribution_rows(s.worktrees, times, s.samples, |x| x.worktree, query)
     times = rank_groups(s.samples, s.day_rows, mut buf, |x| x.day, |x| x.us)
     total.by_day = day_stats_rows(s.day_keys, s.day_rows, times, s.samples, query)
     times = rank_groups(s.samples, s.outcomes.rows, mut buf, |x| x.outcome, |x| x.us)
     total.by_outcome = outcome_stats_rows(s.outcomes, times, total.total_calls, query.top_n)
     move total
+}
+
+/// One measure in two windows. `change_pct` is `.None` when the baseline is zero.
+@derive(Copy, std.Json)
+pub struct MetricDelta {
+    pub baseline: f64,
+    pub current: f64,
+    pub change: f64,
+    pub change_pct: Option<f64>,
+    pub breach: bool,
+}
+
+/// One tool, or one command of it, in two windows. A row of `by_tool` has an empty `cmd`.
+/// A call that is missing from one window has zero calls there and never breaches.
+@derive(std.Json)
+pub struct CallDelta {
+    pub tool: str,
+    pub cmd: str,
+    pub baseline_calls: u64,
+    pub current_calls: u64,
+    pub p50_us: MetricDelta,
+    pub p95_us: MetricDelta,
+    /// Breaches only with 100 calls in each window. Below that it is the slowest call.
+    pub p99_us: MetricDelta,
+    pub p50_rss_kb: MetricDelta,
+    pub error_rate_pct: MetricDelta,
+    pub tokens_per_call: MetricDelta,
+    pub fallback_rate_pct: MetricDelta,
+    pub breached: bool,
+}
+
+/// How much worse a measure may get. Latency, memory and tokens must pass both the percentage
+/// and the absolute limit, so a tiny call cannot breach on noise. Rates use percentage points.
+@derive(std.Json)
+pub struct DeltaLimits {
+    pub min_calls: u64 = 5,
+    pub latency_pct: f64 = 25.0,
+    pub latency_us: f64 = 1000.0,
+    pub rss_pct: f64 = 25.0,
+    pub rss_kb: f64 = 1024.0,
+    pub token_pct: f64 = 25.0,
+    pub tokens: f64 = 50.0,
+    pub error_points: f64 = 5.0,
+    pub fallback_points: f64 = 5.0,
+}
+
+@derive(std.Json)
+pub struct WindowDelta {
+    pub baseline_calls: u64,
+    pub current_calls: u64,
+    /// The number of commands in `by_cmd` with a breach.
+    pub breaches: u64,
+    pub by_tool: Vec<CallDelta>,
+    pub by_cmd: Vec<CallDelta>,
+    pub limits: DeltaLimits,
+}
+
+@derive(Copy)
+priv struct Side {
+    calls: u64 = 0, errors: u64 = 0, fallbacks: u64 = 0, tokens: u64 = 0,
+    p50: u64 = 0, p95: u64 = 0, p99: u64 = 0, rss: u64 = 0,
+}
+
+priv fn per_call(total: u64, calls: u64) -> f64 {
+    if calls == 0 { 0.0 } else { total.to_f64() / calls.to_f64() }
+}
+
+// `pct` and `floor` both have to give way before a rise counts.
+priv fn delta_of(baseline: f64, current: f64, rated: bool, pct: f64, floor: f64) -> MetricDelta {
+    let change = current - baseline
+    MetricDelta {
+        baseline, current, change,
+        change_pct: if baseline > 0.0 { .Some(change * 100.0 / baseline) } else { .None },
+        breach: rated && change > floor && change * 100.0 > baseline * pct,
+    }
+}
+
+priv fn call_delta(key: str, b: Side, c: Side, limits: DeltaLimits) -> CallDelta {
+    let space = std.bytes.find_byte(key, 0, key.len(), ' ')
+    let rated = b.calls > 0 && c.calls > 0 && b.calls >= limits.min_calls && c.calls >= limits.min_calls
+    let tail = rated && b.calls >= 100 && c.calls >= 100
+    let row = CallDelta {
+        tool: key[0..space].clone(), cmd: key[std.num.min(space + 1, key.len())..].clone(),
+        baseline_calls: b.calls, current_calls: c.calls,
+        p50_us: delta_of(b.p50.to_f64(), c.p50.to_f64(), rated, limits.latency_pct, limits.latency_us),
+        p95_us: delta_of(b.p95.to_f64(), c.p95.to_f64(), rated, limits.latency_pct, limits.latency_us),
+        p99_us: delta_of(b.p99.to_f64(), c.p99.to_f64(), tail, limits.latency_pct, limits.latency_us),
+        p50_rss_kb: delta_of(b.rss.to_f64(), c.rss.to_f64(), rated, limits.rss_pct, limits.rss_kb),
+        error_rate_pct: delta_of(percent(b.errors, b.calls), percent(c.errors, c.calls), rated, 0.0, limits.error_points),
+        tokens_per_call: delta_of(per_call(b.tokens, b.calls), per_call(c.tokens, c.calls), rated, limits.token_pct, limits.tokens),
+        fallback_rate_pct: delta_of(percent(b.fallbacks, b.calls), percent(c.fallbacks, c.calls), rated, 0.0, limits.fallback_points),
+        breached: false,
+    }
+    row.breached = row.p50_us.breach || row.p95_us.breach || row.p99_us.breach || row.p50_rss_kb.breach ||
+        row.error_rate_pct.breach || row.tokens_per_call.breach || row.fallback_rate_pct.breach
+    move row
+}
+
+priv fn tool_sides(s: StatsSummary) -> Map<str, Side> {
+    let out = Map.new<str, Side>()
+    for t in s.by_tool {
+        out.insert(t.name.clone(), Side {
+            calls: t.calls, errors: t.errors, fallbacks: t.fallbacks, tokens: t.total_est_tokens,
+            p50: t.p50_us, p95: t.p95_us, p99: t.p99_us, rss: t.p50_rss_kb,
+        })
+    }
+    move out
+}
+
+priv fn cmd_sides(s: StatsSummary) -> Map<str, Side> {
+    let out = Map.new<str, Side>()
+    for t in s.by_cmd {
+        out.insert("${t.tool} ${t.cmd}", Side {
+            calls: t.calls, errors: t.errors, fallbacks: t.fallbacks, tokens: t.total_est_tokens,
+            p50: t.p50_us, p95: t.p95_us, p99: t.p99_us, rss: t.p50_rss_kb,
+        })
+    }
+    move out
+}
+
+priv fn delta_rows(b: Map<str, Side>, c: Map<str, Side>, limits: DeltaLimits) -> Vec<CallDelta> {
+    let out = Vec.new<CallDelta>()
+    for key in c.keys_view() { out.push(call_delta(key, b.lookup(key) ?? Side {}, c.lookup(key) ?? Side {}, limits)) }
+    for key in b.keys_view() {
+        if !c.contains(key) { out.push(call_delta(key, b.lookup(key) ?? Side {}, Side {}, limits)) }
+    }
+    // Breaches first, then the busiest calls.
+    out.sort_by(|x, y| first_of([y.breached.cmp(x.breached), y.current_calls.cmp(x.current_calls),
+        y.baseline_calls.cmp(x.baseline_calls), x.tool.cmp(y.tool), x.cmd.cmp(y.cmd)]))
+    move out
+}
+
+/// Compares two windows of one log with the default limits. Each query keeps its own filters
+/// and time bounds, and both read the same clock once. `current_q.top_n` limits the rows.
+pub fn compare_windows(path: str, baseline_q: StatsQuery, current_q: StatsQuery) -> WindowDelta
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    compare_windows_at(path, baseline_q, current_q, DeltaLimits {}, std.sys.Clock.wall().ns / 1000000000)
+}
+
+/// `compare_windows` with your own limits and time.
+pub fn compare_windows_at(path: str, baseline_q: StatsQuery, current_q: StatsQuery, limits: DeltaLimits, now_ts: i64)
+    -> WindowDelta needs { std.sys.Fs }
+{
+    // A limited breakdown would show a missing row as a missing call.
+    let b = query_stats(path, StatsQuery { top_n: 0, ..baseline_q.clone() }, now_ts)
+    let c = query_stats(path, StatsQuery { top_n: 0, ..current_q.clone() }, now_ts)
+    let by_cmd = delta_rows(cmd_sides(b), cmd_sides(c), limits)
+    let by_tool = delta_rows(tool_sides(b), tool_sides(c), limits)
+    let breaches = 0u64
+    for row in by_cmd { if row.breached { breaches += 1 } }
+    by_cmd.truncate(limit(current_q.top_n))
+    by_tool.truncate(limit(current_q.top_n))
+    WindowDelta {
+        baseline_calls: b.total_calls, current_calls: c.total_calls, breaches,
+        by_tool: move by_tool, by_cmd: move by_cmd, limits: limits.clone(),
+    }
 }
 
 /// `query_stats` with the filters of version 0.1.0.

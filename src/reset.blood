@@ -11,7 +11,7 @@ priv fn drops(raw: [u8], what: Drop) -> bool {
     }
 }
 
-// Copies the lines to keep and returns how many it left out. Writers take no lock, so
+// Copies the lines to keep and returns how many it left out. Appends take no lock, so
 // read again until the log stops growing. `.None` means that the log was replaced.
 priv fn copy_kept(path: str, out: std.sys.AtomicFile, opened: std.sys.Stat, what: Drop) -> Option<u64>
     needs { std.sys.Fs } fails { std.sys.IoError }
@@ -62,10 +62,15 @@ priv fn rewrite(path: str, what: Drop) -> u64 needs { std.sys.Fs } fails { std.s
 // backup, where the second pass finds nothing more to remove.
 priv fn rewrite_both(path: str, what: Drop) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let backup = "$path.1"
+    let baseline = baseline_path(path)
     let _ = check_file(path)?
     let _ = check_file(backup)?
+    let derived = check_file(baseline)?
     let removed = rewrite(path, what)?
-    removed + rewrite(backup, what)?
+    removed += rewrite(backup, what)?
+    // The baseline still counts the removed records. The next update rebuilds it.
+    if derived && removed > 0 { std.sys.Fs.remove(baseline)? }
+    removed
 }
 
 /// Removes the records of one tool from both generations and returns their number. Every

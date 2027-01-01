@@ -634,13 +634,16 @@ test "scratch projects" {
     }
 }
 
-// The rules of version 0.4.0 on a full decode, without any fast path.
+// The current rules on a full decode, without any fast path.
 priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
     if raw.len() == 0 || raw.len() >= 512 { return .None }
     let e = std.json.decode<TelemetryEvent>(std.text.from_utf8_slice(raw) ?? return .None) ?? return .None
     let shim = e.tool == "bshim" && is_fallback(e.cmd)
     if e.tool.is_empty() || label(e.tool) != e.tool || (label(e.cmd) != e.cmd && !shim) ||
-        e.project.len() > 64 || basename(e.project) != e.project { return .None }
+        !is_project(e.project) { return .None }
+    e.project = basename(e.project)
+    e.span_id = span_id_label(e.span_id)
+    e.parent_span_id = span_id_label(e.parent_span_id)
     e.model = attribution_label(e.model)
     e.account = attribution_label(e.account)
     e.provider = attribution_label(e.provider)
@@ -654,25 +657,10 @@ priv fn slow_row(raw: [u8]) -> Option<TelemetryEvent> {
     .Some(move e)
 }
 
-priv fn owned(r: Row) -> TelemetryEvent {
-    TelemetryEvent {
-        ts: r.ts, us: r.us, rss_kb: r.rss_kb, out_bytes: r.out_bytes, est_tokens: r.est_tokens, exit: r.exit,
-        tool: std.text.from_utf8_slice(r.tool) ?? "?", cmd: std.text.from_utf8_slice(r.cmd) ?? "?",
-        project: std.text.from_utf8_slice(r.project) ?? "?", model: std.text.from_utf8_slice(r.model) ?? "?",
-        account: std.text.from_utf8_slice(r.account) ?? "?", provider: std.text.from_utf8_slice(r.provider) ?? "?",
-        session: std.text.from_utf8_slice(r.session) ?? "?", worktree: std.text.from_utf8_slice(r.worktree) ?? "?",
-        outcome: std.text.from_utf8_slice(r.outcome) ?? "?",
-        trace_id: std.text.from_utf8_slice(r.trace_id) ?? "?",
-        parent_tool: std.text.from_utf8_slice(r.parent_tool) ?? "?",
-        handle_kind: std.text.from_utf8_slice(r.handle_kind) ?? "?",
-        cache_state: std.text.from_utf8_slice(r.cache_state) ?? "?",
-        selftest: r.selftest,
-    }
-}
 
 priv fn fast_row(raw: [u8]) -> Option<TelemetryEvent> {
     let plain = ""
-    .Some(owned(read_row(raw, mut plain) ?? return .None))
+    .Some(event_of(read_row(raw, mut plain) ?? return .None))
 }
 
 // The general path alone, which `read_row` skips for lines in our own layout.
@@ -689,9 +677,9 @@ priv fn general_row(raw: [u8]) -> Option<TelemetryEvent> {
         e.worktree = worktree_label(e.worktree)
         e.outcome = outcome_label(e.outcome)
         plain = std.json.encode(e)
-        return .Some(owned(cursor_row(plain) ?? return .None))
+        return .Some(event_of(cursor_row(plain) ?? return .None))
     }
-    .Some(owned(cursor_row_normalized(raw, mut plain) ?? return .None))
+    .Some(event_of(cursor_row_normalized(raw, mut plain) ?? return .None))
 }
 
 priv fn shown(e: Option<TelemetryEvent>) -> str {

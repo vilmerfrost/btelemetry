@@ -1,6 +1,9 @@
 namespace btelemetry
 
 priv const LOG_CAP: u64 = 10485760
+// How far past the cap writers may append while another one rotates. It stays well below
+// the 64 KiB that readers allow past the cap, so 64 writers can overshoot it at once.
+priv const LOG_SLACK: u64 = 32768
 
 priv fn check_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = try { std.sys.Fs.stat(path)? } catch {
@@ -11,13 +14,17 @@ priv fn check_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     true
 }
 
+/// Removes both generations and the baseline that was computed from them.
 pub fn reset_log(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if path.is_empty() { fail std.sys.io_of(std.os.EINVAL, path) }
     let backup = "$path.1"
+    let baseline = baseline_path(path)
     let current = check_file(path)?
     let previous = check_file(backup)?
+    let derived = check_file(baseline)?
     if current { std.sys.Fs.remove(path)? }
     if previous { std.sys.Fs.remove(backup)? }
+    if derived { std.sys.Fs.remove(baseline)? }
 }
 
 priv fn open_log(path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs }
@@ -38,29 +45,48 @@ priv fn append_line(path: str, line: str) needs { std.sys.Fs, std.os.Libc }
 {
     // Refuse an oversized line before opening or rotating either generation.
     if line.len() > RECORD_CAP { return }
-    for attempt in 0..2 {
+    for _ in 0..3 {
         let fd = open_log(path)?
         defer std.os.close_quiet(move fd)
         let st = std.sys.Fs.stat_fd(fd)?
         if !(st.kind is .File) || st.nlink != 1 { return }
         let raw = fd.borrow().raw_fd()
         if (st.mode & 4095u16) != 384u16 { std.os.fchmod(raw, 384u32)? }
-        if st.len <= LOG_CAP - line.len() {
-            // A short write is a dropped record. Never interleave a second write.
-            let _ = std.os.Libc.write(raw, line)?
-            return
-        }
-        if attempt != 0 { return }
-        rotate(path, st)?
+        let fits = st.len <= LOG_CAP - line.len()
+        if !fits && rotate(path, fd, line.len())? { continue }
+        // Another writer is rotating this file. Append to it instead of waiting.
+        if !fits && st.len > LOG_CAP + LOG_SLACK { return }
+        // A short write is a dropped record. Never interleave a second write.
+        let _ = std.os.Libc.write(raw, line)?
+        return
     }
 }
 
-// Move an existing log only if another writer has not already rotated it.
-priv fn rotate(path: str, opened: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+// Moves a full log to the backup. Returns true when the caller must open the path again,
+// and false when another writer holds the lock. Never waits.
+//
+// The lock belongs to the open file, not to its name. Only the holder of the lock on the
+// file at `path` may rename it, so the path cannot change between the check and the
+// rename. A late writer that still holds the old file finds a different inode and stops.
+// Without this, it renamed the new, nearly empty log over the full backup.
+priv fn rotate(path: str, fd: std.os.Fd, need: u64) -> bool
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError }
+{
+    try { std.os.flock(fd, .ExclusiveNonBlocking)? } catch {
+        // Some network filesystems have no locks. Rotate there without one, or the log
+        // would stop at the cap for good.
+        std.os.Errno { code } => if code == std.os.EAGAIN { return false },
+    }
+    let opened = std.sys.Fs.stat_fd(fd)?
+    let current = try { std.sys.Fs.stat(path)? } catch {
+        // The path is missing for a moment between another rename and the next open.
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        _ => ?,
+    }
+    if current.dev != opened.dev || current.inode != opened.inode { return true }
+    if opened.len <= LOG_CAP - need { return true }
     let backup = "$path.1"
     let _ = check_file(backup)?
-    let current = std.sys.Fs.stat(path)?
-    if current.dev == opened.dev && current.inode == opened.inode {
-        std.sys.Fs.rename(path, backup)?
-    }
+    std.sys.Fs.rename(path, backup)?
+    true
 }

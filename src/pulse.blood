@@ -1,0 +1,418 @@
+namespace btelemetry
+
+/// One call of a turn. Nodes are in tree order: a child follows its parent with `depth + 1`.
+@derive(std.Json)
+pub struct FlameNode {
+    pub span_id: str,
+    pub tool: str,
+    pub cmd: str,
+    pub depth: u64,
+    /// Index of the parent in `nodes`. `.None` for a root.
+    pub parent: Option<u64>,
+    pub children: u64 = 0,
+    /// Wall time of the call, its children included.
+    pub total_us: u64,
+    /// Time that no child accounts for.
+    pub self_us: u64 = 0,
+    /// Sum of the direct children. It can pass `total_us` when they ran in parallel.
+    pub child_us: u64 = 0,
+    pub rss_kb: u64,
+    pub est_tokens: u64,
+    /// Tokens of this call and everything below it.
+    pub tree_tokens: u64,
+    pub exit: u8,
+    pub outcome: str,
+    pub cache_state: str,
+    /// Extra time of a cold call over the mean warm call of the same command.
+    pub cold_penalty_us: u64 = 0,
+    /// A stock tool answered instead of Blood.
+    pub fallback: bool,
+    /// The record names a parent that the log does not hold.
+    pub orphan: bool,
+    /// The parent was found by tool name and time, because the record has no parent span.
+    pub inferred: bool,
+    pub critical: bool = false,
+}
+
+/// The call tree of one trace.
+@derive(std.Json)
+pub struct TurnFlamegraph {
+    pub trace_id: str,
+    pub calls: u64,
+    pub errors: u64,
+    /// The root calls one after another, but never longer than the turn itself. Exact for
+    /// one root. With several it is an estimate, because records hold whole seconds.
+    pub wall_us: u64,
+    pub self_us: u64,
+    pub peak_rss_kb: u64,
+    pub total_est_tokens: u64,
+    pub cold_calls: u64,
+    pub cold_penalty_us: u64,
+    pub shim_fallbacks: u64,
+    /// Time in fallback calls. One inside another counts once.
+    pub fallback_tax_us: u64,
+    pub orphans: u64,
+    pub max_depth: u64,
+    /// Indexes into `nodes`: the slowest root, then the slowest child at each level.
+    pub critical_path: Vec<u64>,
+    pub nodes: Vec<FlameNode>,
+}
+
+priv const NO_PARENT: u64 = std.u64.MAX
+
+priv fn call_key(tool: str, cmd: str) -> str { "$tool $cmd" }
+
+priv fn is_fallback_event(e: TelemetryEvent) -> bool {
+    e.outcome == "fallback" || (e.tool == "bshim" && is_fallback(e.cmd))
+}
+
+priv fn is_failed_event(e: TelemetryEvent) -> bool { e.exit != 0 && e.outcome != "expected_miss" }
+
+// The second in which a call started, rounded down.
+priv fn start_second(e: TelemetryEvent) -> i64 {
+    e.ts.saturating_sub((e.us / 1000000).to_i64()).saturating_sub(1)
+}
+
+// A record without a parent span still names its caller's tool. Calls are logged when they
+// end, so the nearest caller is the next longer call of that tool that was already running.
+priv fn infer_parent(events: Vec<TelemetryEvent>, child: u64) -> u64 {
+    let e = events[child]
+    for i in child + 1..std.num.min(child + 257, events.len()) {
+        let p = events[i]
+        if p.tool == e.parent_tool && p.us >= e.us && p.ts >= e.ts && start_second(p) <= e.ts { return i }
+    }
+    NO_PARENT
+}
+
+// Finds the parent of each call. Equal span IDs are possible, so the tool name decides
+// between them. A loop, which only a damaged log can hold, is cut at its first call.
+priv fn link_parents(events: Vec<TelemetryEvent>, mut inferred: Vec<bool>) -> Vec<u64> {
+    let first = Map.new<str, u64>()
+    let same = Vec.filled<u64>(events.len(), NO_PARENT)
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        if events[i].span_id.is_empty() { continue }
+        same[i] = first.lookup(events[i].span_id) ?? NO_PARENT
+        first.insert(events[i].span_id.clone(), i)
+    }
+    let out = Vec.filled<u64>(events.len(), NO_PARENT)
+    for at in 0..events.len() {
+        let e = events[at]
+        if e.parent_span_id.is_empty() {
+            if !e.parent_tool.is_empty() { out[at] = infer_parent(events, at) }
+            inferred[at] = out[at] != NO_PARENT
+            continue
+        }
+        let p = first.lookup(e.parent_span_id) ?? NO_PARENT
+        let tries = 0u64
+        while p != NO_PARENT && tries < 64 {
+            tries += 1
+            if p != at && (out[at] == NO_PARENT || events[p].tool == e.parent_tool) {
+                out[at] = p
+                if events[p].tool == e.parent_tool { break }
+            }
+            p = same[p]
+        }
+    }
+    // 0 is new, 1 is on the current walk, 2 is known to reach a root.
+    let state = Vec.filled<u8>(events.len(), 0)
+    for start in 0..events.len() {
+        let at = start
+        while at != NO_PARENT && state[at] == 0 {
+            state[at] = 1
+            at = out[at]
+        }
+        // Mark the whole walk before the cut, which would end it early.
+        let again = if at != NO_PARENT && state[at] == 1 { at } else { NO_PARENT }
+        at = start
+        while at != NO_PARENT && state[at] == 1 {
+            state[at] = 2
+            at = out[at]
+        }
+        if again != NO_PARENT { out[again] = NO_PARENT }
+    }
+    move out
+}
+
+priv fn turn_wall(events: Vec<TelemetryEvent>, parents: Vec<u64>) -> u64 {
+    let sum = 0u64
+    let longest = 0u64
+    let from = std.i64.MAX
+    let to = std.i64.MIN
+    for i in 0..events.len() {
+        if parents[i] != NO_PARENT { continue }
+        sum = sum.saturating_add(events[i].us)
+        longest = std.num.max(longest, events[i].us)
+        from = std.num.min(from, start_second(events[i]))
+        to = std.num.max(to, events[i].ts)
+    }
+    if longest == 0 { return 0 }
+    let extent = std.num.max(to.saturating_sub(from), 0).to_u64().saturating_add(1).saturating_mul(1000000)
+    std.num.max(longest, std.num.min(sum, extent))
+}
+
+// Mean warm time for each command.
+priv fn add_warm(mut warm: Map<str, Moments>, mut counts: Map<str, u64>, e: TelemetryEvent) {
+    if e.cache_state != "warm" { return }
+    let key = call_key(e.tool, e.cmd)
+    let n = (counts.lookup(key) ?? 0) + 1
+    let m = warm.lookup(key) ?? Moments {}
+    add_sample(mut m, e.us.to_f64(), n)
+    warm.insert(key.clone(), m)
+    counts.insert(move key, n)
+}
+
+// Every walk here is a loop, so a very deep chain cannot overflow the stack.
+priv fn turn_of(trace_id: str, events: Vec<TelemetryEvent>, warm: Map<str, Moments>) -> TurnFlamegraph {
+    let inferred = Vec.filled<bool>(events.len(), false)
+    let parents = link_parents(events, mut inferred)
+    // Sibling lists in log order, built from the end.
+    let head = Vec.filled<u64>(events.len(), NO_PARENT)
+    let next = Vec.filled<u64>(events.len(), NO_PARENT)
+    let stack = Vec.new<(u64, u64, u64)>()
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        if parents[i] == NO_PARENT { stack.push((i, NO_PARENT, 0)); continue }
+        next[i] = head[parents[i]]
+        head[parents[i]] = i
+    }
+    let g = TurnFlamegraph {
+        trace_id: trace_id.clone(), calls: events.len(), errors: 0, wall_us: turn_wall(events, parents),
+        self_us: 0, peak_rss_kb: 0, total_est_tokens: 0, cold_calls: 0, cold_penalty_us: 0, shim_fallbacks: 0,
+        fallback_tax_us: 0, orphans: 0, max_depth: 0, critical_path: [], nodes: Vec.with_capacity<FlameNode>(events.len()),
+    }
+    // Whether a call above this one already counts as a fallback.
+    let covered = Vec.with_capacity<bool>(events.len())
+    while (try stack.pop()) is .Ok(item) {
+        let (at, parent, depth) = item
+        let e = events[at]
+        let node = g.nodes.len()
+        let fallback = is_fallback_event(e)
+        let inside = parent != NO_PARENT && covered[parent]
+        if fallback {
+            g.shim_fallbacks += 1
+            if !inside { g.fallback_tax_us = g.fallback_tax_us.saturating_add(e.us) }
+        }
+        covered.push(inside || fallback)
+        let orphan = parent == NO_PARENT && (!e.parent_span_id.is_empty() || !e.parent_tool.is_empty())
+        if orphan { g.orphans += 1 }
+        if is_failed_event(e) { g.errors += 1 }
+        g.peak_rss_kb = std.num.max(g.peak_rss_kb, e.rss_kb)
+        g.total_est_tokens = g.total_est_tokens.saturating_add(e.est_tokens)
+        g.max_depth = std.num.max(g.max_depth, depth)
+        g.nodes.push(FlameNode {
+            span_id: e.span_id.clone(), tool: e.tool.clone(), cmd: e.cmd.clone(), depth,
+            parent: if parent == NO_PARENT { .None } else { .Some(parent) },
+            total_us: e.us, rss_kb: e.rss_kb, est_tokens: e.est_tokens, tree_tokens: e.est_tokens, exit: e.exit,
+            outcome: e.outcome.clone(), cache_state: e.cache_state.clone(), fallback, orphan, inferred: inferred[at],
+        })
+        // The stack reverses its input, so push the siblings from last to first.
+        let from = stack.len()
+        let child = head[at]
+        while child != NO_PARENT {
+            stack.push((child, node, depth + 1))
+            child = next[child]
+        }
+        let a = from
+        let b = stack.len()
+        while a + 1 < b {
+            b -= 1
+            let low = stack[a]
+            stack[a] = stack[b]
+            stack[b] = low
+            a += 1
+        }
+    }
+    finish_turn(mut g, warm)
+    move g
+}
+
+// Children come after their parent, so one pass from the end sums every subtree.
+priv fn finish_turn(mut g: TurnFlamegraph, warm: Map<str, Moments>) {
+    let slowest = Vec.filled<u64>(g.nodes.len(), NO_PARENT)
+    let root = NO_PARENT
+    let i = g.nodes.len()
+    while i > 0 {
+        i -= 1
+        let us = g.nodes[i].total_us
+        let own = us - std.num.min(us, g.nodes[i].child_us)
+        g.nodes[i].self_us = own
+        g.self_us = g.self_us.saturating_add(own)
+        if g.nodes[i].cache_state == "cold" {
+            g.cold_calls += 1
+            if warm.lookup(call_key(g.nodes[i].tool, g.nodes[i].cmd)) is .Some(m) {
+                // Never more than its own time, so nested cold calls do not count twice.
+                let extra = std.num.min(us.saturating_sub(m.mean.to_u64()), own)
+                g.nodes[i].cold_penalty_us = extra
+                g.cold_penalty_us = g.cold_penalty_us.saturating_add(extra)
+            }
+        }
+        if g.nodes[i].parent is .Some(p) {
+            let tokens = g.nodes[i].tree_tokens
+            g.nodes[p].children += 1
+            g.nodes[p].child_us = g.nodes[p].child_us.saturating_add(us)
+            g.nodes[p].tree_tokens = g.nodes[p].tree_tokens.saturating_add(tokens)
+            if slowest[p] == NO_PARENT || us >= g.nodes[slowest[p]].total_us { slowest[p] = i }
+        } else if root == NO_PARENT || us >= g.nodes[root].total_us { root = i }
+    }
+    while root != NO_PARENT {
+        g.nodes[root].critical = true
+        g.critical_path.push(root)
+        root = slowest[root]
+    }
+}
+
+priv struct Turns {
+    index: Map<str, u64> = Map.new(),
+    names: Vec<str> = [],
+    events: Vec<Vec<TelemetryEvent>> = [],
+    wanted: Vec<bool> = [],
+    warm: Map<str, Moments> = Map.new(),
+    warm_counts: Map<str, u64> = Map.new(),
+}
+
+priv fn add_turn_event(mut t: Turns, move e: TelemetryEvent, wanted: bool) {
+    add_warm(mut t.warm, mut t.warm_counts, e)
+    if e.trace_id.is_empty() { return }
+    let at = t.index.lookup(e.trace_id) ?? {
+        let id = t.names.len()
+        t.index.insert(e.trace_id.clone(), id)
+        t.names.push(e.trace_id.clone())
+        t.events.push([])
+        t.wanted.push(false)
+        id
+    }
+    if wanted { t.wanted[at] = true }
+    t.events[at].push(move e)
+}
+
+// Slowest turns first.
+priv fn turns_to_graphs(t: Turns, top_n: u64) -> Vec<TurnFlamegraph> {
+    let out = Vec.new<TurnFlamegraph>()
+    for i in 0..t.names.len() {
+        if t.wanted[i] { out.push(turn_of(t.names[i], t.events[i], t.warm)) }
+    }
+    out.sort_by(|a, b| first_of([b.wall_us.cmp(a.wall_us), a.trace_id.cmp(b.trace_id)]))
+    out.truncate(limit(top_n))
+    move out
+}
+
+/// Builds the call tree of every trace in `events`, which must be in log order. Events
+/// without a trace only supply warm times. The slowest turn comes first.
+pub fn flamegraphs_of(events: Vec<TelemetryEvent>) -> Vec<TurnFlamegraph> {
+    let t = Turns {}
+    for e in events { add_turn_event(mut t, e.clone(), true) }
+    turns_to_graphs(t, 0)
+}
+
+/// Builds the call trees from both generations of a log, slowest turn first. The time
+/// window, `trace_id` and the selftest rules choose the records. Every other filter
+/// chooses whole turns with at least one matching call, so no tree loses its parents.
+pub fn build_flamegraphs(path: str, query: StatsQuery, now_ts: i64) -> Vec<TurnFlamegraph> needs { std.sys.Fs } {
+    let w = window_of(query, now_ts)
+    let t = Turns {}
+    each_logged(path) { row =>
+        let hidden = if query.only_selftest { !is_selftest_row(row) } else { !query.include_selftest && is_selftest_row(row) }
+        let in_trace = row.trace_id.len() > 0 && (query.trace_id.is_empty() || std.bytes.eq(row.trace_id, query.trace_id))
+        if row.ts >= w.since && row.ts <= w.until && !hidden && (in_trace || std.bytes.eq(row.cache_state, "warm")) {
+            let wanted = in_trace && selected(row, w, query) && (!query.errors_only || is_failed_row(row))
+            let e = event_of(row)
+            // Another trace still supplies its warm times.
+            if !in_trace { e.trace_id = "" }
+            add_turn_event(mut t, move e, wanted)
+        }
+    }
+    turns_to_graphs(t, query.top_n)
+}
+
+/// The call tree of one trace, selftest records included. `.None` when the log has no such trace.
+pub fn build_turn_flamegraph(path: str, trace_id: str, now_ts: i64) -> Option<TurnFlamegraph> needs { std.sys.Fs } {
+    if trace_id_label(trace_id).is_empty() { return .None }
+    let found = build_flamegraphs(path, StatsQuery { trace_id: trace_id.clone(), include_selftest: true }, now_ts)
+    try found.pop()
+}
+
+priv fn each_logged(path: str, f: |Row| -> ()) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    for name in ["$path.1", path.clone()] {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(name, LOG_CAP + 65536) ?? continue
+        let malformed = 0u64
+        each_row(data, mut malformed) { row => f(row) }
+    }
+}
+
+priv fn show_us(us: u64) -> str {
+    if us < 1000 { return "${us}us" }
+    if us < 1000000 { return "${std.text.fmt_f64_fixed(us.to_f64() / 1000.0, 1)}ms" }
+    "${std.text.fmt_f64_fixed(us.to_f64() / 1000000.0, 2)}s"
+}
+
+priv fn show_kb(kb: u64) -> str {
+    if kb < 1024 { "${kb}KB" } else { "${std.text.fmt_f64_fixed(kb.to_f64() / 1024.0, 1)}MB" }
+}
+
+// Events can come from a caller. Keep control characters out of the terminal.
+priv fn push_plain(mut out: str, text: str) {
+    for c in std.bytes.of_str(text) { out.push_byte(if c > 32 && c < 127 { c } else { '?' }) }
+}
+
+priv fn push_name(mut out: str, n: FlameNode) {
+    push_plain(mut out, n.tool)
+    if !n.cmd.is_empty() {
+        out.push(" ")
+        push_plain(mut out, n.cmd)
+    }
+}
+
+priv const RENDER_ROWS: u64 = 200
+priv const RENDER_DEPTH: u64 = 24
+
+/// Draws one turn as a compact ASCII tree. `*` marks the critical path and the bar shows
+/// the share of the turn. Shows at most 200 calls and 24 levels, and says what it left out.
+pub fn render_flamegraph(g: TurnFlamegraph) -> str {
+    let out = "trace "
+    push_plain(mut out, g.trace_id)
+    out.push("  wall ${show_us(g.wall_us)}  calls ${g.calls}  errors ${g.errors}  peak ${show_kb(g.peak_rss_kb)}  tokens ${g.total_est_tokens}\n")
+    if g.cold_calls + g.shim_fallbacks + g.orphans > 0 {
+        out.push("cold ${g.cold_calls} (+${show_us(g.cold_penalty_us)})  fallback ${g.shim_fallbacks} (${show_us(g.fallback_tax_us)})  orphans ${g.orphans}\n")
+    }
+    // For each open level, how many siblings are still to come.
+    let open = Vec.new<u64>()
+    let shown = std.num.min(g.nodes.len(), RENDER_ROWS)
+    for i in 0..shown {
+        let n = g.nodes[i]
+        open.truncate(n.depth)
+        if n.depth > 0 {
+            let above = n.depth - 1
+            for level in 0..std.num.min(above, RENDER_DEPTH) { out.push(if open[level] > 0 { "|  " } else { "   " }) }
+            if above > RENDER_DEPTH { out.push("(level ${n.depth}) ") }
+            if open[above] > 0 { open[above] -= 1 }
+            out.push(if open[above] > 0 { "|- " } else { "`- " })
+        }
+        if n.critical { out.push("*") }
+        push_name(mut out, n)
+        let share = percent(n.total_us, g.wall_us)
+        out.push("  ${show_us(n.total_us)} (self ${show_us(n.self_us)})  ${std.text.fmt_f64_fixed(share, 0)}% ")
+        for _ in 0..std.num.min((share / 10.0).to_u64() + 1, 10) { out.push("#") }
+        out.push("  ${show_kb(n.rss_kb)}  ${n.est_tokens}tok")
+        if n.exit != 0 { out.push("  exit ${n.exit}") }
+        if n.cache_state == "cold" { out.push("  cold") }
+        if n.fallback { out.push("  fallback") }
+        if n.orphan { out.push("  orphan") }
+        out.push("\n")
+        open.push(n.children)
+    }
+    if g.nodes.len() > shown { out.push("... ${g.nodes.len() - shown} more calls\n") }
+    if g.critical_path.len() > 1 {
+        out.push("critical ")
+        for i in 0..std.num.min(g.critical_path.len(), 12) {
+            if i > 0 { out.push(" > ") }
+            push_name(mut out, g.nodes[g.critical_path[i]])
+        }
+        if g.critical_path.len() > 12 { out.push(" > ... ${g.critical_path.len() - 12} more") }
+        out.push("\n")
+    }
+    move out
+}

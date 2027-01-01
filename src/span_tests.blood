@@ -1,0 +1,331 @@
+namespace btelemetry
+
+priv fn next_random(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    state >> 33
+}
+
+priv fn log_rows(path: str) -> Vec<TelemetryEvent> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out = Vec.new<TelemetryEvent>()
+    for line in std.sys.Fs.read_text(path)?.trim().lines() {
+        assert line.len() < RECORD_CAP && same_row(line) && own_row(line).is_some()
+        out.push(std.json.decode<TelemetryEvent>(line)?)
+    }
+    move out
+}
+
+test "every opt out prevents filesystem creation" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        for (name, off, on) in [("BTELEMETRY_OFF", "1", "0"), ("BLOODTOOLS_TELEMETRY", "0", "1"), ("BLOODTOOLS_NO_TELEMETRY", "1", "0")] {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+                std.sys.Env.Test.set(name, off)
+                finish(begin("btest", ""), 0)
+                record_call("btest", "", 1, 0, 0)
+                with_span("btest", "") { _s => () }
+                assert !std.sys.Fs.exists(path)?
+                std.sys.Env.Test.set(name, on)
+                finish(begin("btest", ""), 0)
+                assert log_rows(path)?.len() == 1
+            }
+            std.sys.Fs.remove(path)?
+        }
+    }
+}
+
+test "the home directory name never becomes a project" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let home = "$root/people/janedoe"
+        std.sys.Fs.make_dir_all("$home/work/sub")?
+        std.sys.Fs.make_dir_all("$home/app/.git")?
+        std.sys.Fs.symlink("$root/people", "$root/linked")?
+        std.sys.Fs.symlink(home, "$root/me")?
+        provide { std.sys.Env.Test } {
+            for value in [home.clone(), "$home/", "$home///", "$home/.", "$root//people/janedoe/", "$root/people/JaneDoe",
+                "$root/linked/janedoe", "$root/me", "$root/me/"] {
+                std.sys.Env.Test.set("HOME", value)
+                assert project_outside_home(home).is_empty()
+                assert project_outside_home("$home/app") == "app"
+                assert project_outside_home("$home/work/sub") == "sub"
+            }
+            // Dotfiles kept in a repository at the home directory.
+            std.sys.Fs.make_dir_all("$home/.git")?
+            std.sys.Env.Test.set("HOME", "$home/")
+            assert project_outside_home(home).is_empty() && project_outside_home("$home/work/sub").is_empty()
+            assert project_outside_home("$home/app") == "app"
+            for value in ["", "/"] {
+                std.sys.Env.Test.set("HOME", value)
+                assert project_outside_home("$home/app") == "app"
+            }
+        }
+    }
+}
+
+// Token bodies are random and the prefixes are joined here, so the source holds no token.
+test "no generated credential reaches a project name" (seed: u64) {
+    let state = seed * 7919 + 3
+    let prefixes = [
+        ("sk", "-proj-"), ("sk", "-ant-"), ("sk", "_live_"), ("pk", "_live_"), ("rk", "_live_"), ("gh", "p_"), ("gh", "o_"),
+        ("gh", "u_"), ("gh", "s_"), ("gh", "r_"), ("github", "_pat_"), ("glp", "at-"), ("xo", "xp-"), ("xo", "xb-"),
+        ("xo", "xa-"), ("AK", "IA"), ("np", "m_"), ("h", "f_"), ("", ""),
+    ]
+    let alphabet: [u8] = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    provide { std.sys.MemFs } {
+        for _ in 0..40 {
+            for parts in prefixes {
+                let token = "${parts.0}${parts.1}"
+                let bare = token.is_empty()
+                match next_random(mut state) % 3 {
+                    0 => token = std.text.ascii_lower_str(token),
+                    1 => {
+                        let upper = std.bytes.Bytes.new()
+                        for c in std.bytes.of_str(token) { upper.push_byte(if is_lower(c) { c - 32 } else { c }) }
+                        token = upper.to_str()?
+                    },
+                    _ => {},
+                }
+                // Without a known prefix, only the length and mix give a token away.
+                let random = std.bytes.of_str(if bare { "a1" } else { "" })
+                for _ in 0..(if bare { 20u64 } else { 6 + next_random(mut state) % 40 }) {
+                    random.push(alphabet[next_random(mut state) % alphabet.len()])
+                }
+                let body = std.text.from_utf8_slice(random)?
+                token.push(body)
+                let before = ["", "my-", "old.", "a_", "my repo ", "tmp-", "btest-torture-", "x.blood-tmp-"][next_random(mut state) % 8]
+                let after = ["", "-old", ".bak", " copy", "_2"][next_random(mut state) % 5]
+                let name = "$before$token$after"
+                let project = detect_project("/work/$name")
+                assert !project.contains(body) && !project.contains(body[0..6])
+                assert project.is_empty() || (bare && before.starts_with(project))
+                // A name that an older version stored is hidden on reading, and its call stays.
+                let e = event("bgit", "log", 5)
+                e.project = name.replace(" ", "_")
+                if e.project.len() > 64 { continue }
+                std.sys.write_text("log", "${std.json.encode(e)}\n")?
+                let s = query_stats("log", StatsQuery { include_selftest: true }, 10)
+                assert s.total_calls == 1 && s.malformed_lines == 0 && !s.by_project[0].name.contains(body[0..6])
+            }
+        }
+    }
+}
+
+test "ordinary project names survive and scratch names keep their class" {
+    provide { std.sys.MemFs } {
+        for name in ["bloodtools", "my-repo", "btest-v069-recursion-progress", "task-runner", "disk-tools", "slovakia-map",
+            "sketch", "npm-tools", "Repo_2.0", "internationalization", "12345678901234567890", "a1b2c3d4e5f6", ".github"] {
+            assert detect_project("/work/$name") == name
+        }
+        let random = std.text.join(["a1b2c3" for _ in 0u64..5], "")
+        assert detect_project("/work/$random").is_empty()
+        assert is_tmp_project(detect_project("/work/demo.blood-tmp-$random"))
+        assert is_selftest_project(detect_project("/work/btest-torture-$random"))
+        // The cut at 64 bytes must not hide that the name held a token.
+        let long = std.text.join(["word-" for _ in 0u64..10], "")
+        assert detect_project("/work/$long$random").is_empty()
+    }
+}
+
+test "a busy rotation appends at once and a stale writer keeps the backup" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let first = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close(move first)?
+        let stale = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close(move stale)?
+        std.sys.Fs.truncate(first, LOG_CAP)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            std.os.flock(first, .ExclusiveNonBlocking)?
+            finish(begin("btest", "run"), 0)
+            let over = std.sys.Fs.stat(path)?.len
+            assert over > LOG_CAP && over < LOG_CAP + 256 && !std.sys.Fs.exists("$path.1")?
+            assert !rotate(path, stale, 100)?
+            // Past the slack the record gives way, so readers can always open the file.
+            std.sys.Fs.truncate(first, LOG_CAP + LOG_SLACK + 1)?
+            finish(begin("btest", "run"), 0)
+            assert std.sys.Fs.stat(path)?.len == LOG_CAP + LOG_SLACK + 1
+            std.os.flock(first, .Unlock)?
+
+            finish(begin("btest", "run"), 0)
+            assert std.sys.Fs.stat("$path.1")?.len == LOG_CAP + LOG_SLACK + 1
+            let fresh = std.sys.Fs.stat(path)?
+            assert fresh.len < 256
+            // This writer opened the full log before the rename. It used to move the new
+            // log over the backup here.
+            assert rotate(path, stale, 100)?
+            assert std.sys.Fs.stat("$path.1")?.len == LOG_CAP + LOG_SLACK + 1
+            assert std.sys.Fs.stat(path)?.inode == fresh.inode
+            // Between a rename and the next open the path is missing.
+            std.sys.Fs.remove(path)?
+            assert rotate(path, stale, 100)?
+            assert std.sys.Fs.stat("$path.1")?.len == LOG_CAP + LOG_SLACK + 1
+        }
+    }
+}
+
+test "a file that another writer already emptied does not rotate" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close(move fd)?
+        std.sys.write_text("$path.1", "history")?
+        assert rotate(path, fd, 100)?
+        assert std.sys.Fs.read_text("$path.1")? == "history" && std.sys.Fs.exists(path)?
+    }
+}
+
+priv fn checked(bad: bool) fails { std.Malformed } {
+    if bad { fail std.Malformed { at: 9 } }
+}
+
+priv fn leaves_early(path: str) -> u64
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc, TelemetrySys }
+{
+    with_span("btest", "early") { s =>
+        add_out_bytes(mut s, path.len())
+        if path.len() == 3 {
+            set_exit(mut s, 4)
+            return 7u64
+        }
+        set_exit(mut s, 5)
+        9
+    }
+}
+
+test "with_span records once on every way out" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            let n = with_span("bgit", "log") { s =>
+                count_str(mut s, "hello")
+                41u64
+            }
+            assert n == 41
+            let failed = try {
+                with_span("bgit", "show") { _s => checked(n == 41)? }?
+            }
+            assert failed.is_err()
+            let refused = try {
+                with_span("bguard", "hook") { s =>
+                    set_exit(mut s, 2)
+                    set_outcome(mut s, .Refused)
+                    checked(n == 41)?
+                }?
+            }
+            assert refused.is_err()
+            with_span("bgit", "config") { s =>
+                set_exit(mut s, 1)
+                set_outcome(mut s, .ExpectedMiss)
+            }
+            assert leaves_early("abc") == 7
+        }
+        let got = [(e.cmd.clone(), e.exit, e.outcome.clone(), e.out_bytes) for e in log_rows(path)?]
+        assert got == [("log", 0u8, "", 5u64), ("show", 1, "error", 0), ("hook", 2, "refused", 0),
+            ("config", 1, "expected_miss", 0), ("early", 4, "", 3)]
+    }
+}
+
+test "child pairs link a chain of processes" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            let top = begin("broute", "plan")
+            let pairs = top.child_env_pairs()
+            assert [p.0.clone() for p in pairs] == ["BLOODTOOLS_TRACE_ID", "BLOODTOOLS_PARENT_TOOL", "BLOODTOOLS_PARENT_SPAN_ID"]
+            assert trace_id_label(pairs[0].1) == top.trace_id && !top.trace_id.is_empty()
+            assert pairs[1].1 == "broute" && span_id_label(pairs[2].1) == top.span_id
+            assert top.child_env_pairs() == pairs
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+                for p in pairs { std.sys.Env.Test.set(p.0, p.1) }
+                let mid = begin("bcomp", "run")
+                // The inherited trace goes on. The parent is now this span.
+                let inner = mid.child_env_pairs()
+                assert inner[0].1 == pairs[0].1 && inner[1].1 == "bcomp" && inner[2].1 == mid.span_id
+                let leaf = begin("bcode", "search")
+                with_trace_id(mut leaf, inner[0].1)
+                with_parent_tool(mut leaf, inner[1].1)
+                with_parent_span_id(mut leaf, inner[2].1)
+                finish(leaf, 0)
+                finish(mid, 0)
+            }
+            finish(top, 0)
+        }
+        assert log_rows(path)?.len() == 3
+        let graphs = build_flamegraphs(path, StatsQuery { include_selftest: true }, std.i64.MAX)
+        assert graphs.len() == 1 && graphs[0].orphans == 0
+        assert [(n.tool.clone(), n.depth, n.inferred) for n in graphs[0].nodes] == [("broute", 0u64, false), ("bcomp", 1, false), ("bcode", 2, false)]
+    }
+}
+
+test "span IDs are valid, distinct and only written inside a trace" {
+    provide { std.sys.Host, std.os.Libc, TelemetrySys } {
+        // Starts that differ by one clock tick give different IDs.
+        let seen = Set.new<u64>()
+        for i in 0i64..5000 { let _ = seen.insert(span_seed("bgit", "log", 1000000 + i * 41) >> 32) }
+        assert seen.len() >= 4998 && span_seed("bgit", "log", 5) != span_seed("bgit", "show", 5)
+        assert span_id_label(begin("bgit", "log").span_id).len() == 8
+        for prefix in TOKEN_PREFIXES { assert is_prefix_start(prefix.byte(0)) }
+        for bad in ["", "1234567", "123456789", "1234567g", "ABCDEF12", "12 45678"] { assert span_id_label(bad).is_empty() }
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BLOODTOOLS_TELEMETRY_FILE", path)
+            std.sys.Env.Test.set("BLOODTOOLS_PARENT_SPAN_ID", "0123abcd")
+            finish(begin("bgit", "log"), 0)
+            std.sys.Env.Test.set("BLOODTOOLS_TRACE_ID", "Run:1")
+            finish(begin("bgit", "log"), 0)
+            record_call("bgit", "log", 5, 0, 0)
+            let s = begin("bgit", "log")
+            s.span_id = "0123abcd"
+            finish(s, 0)
+            s.span_id = "/private/path"
+            s.parent_span_id = "nope"
+            finish(s, 0)
+        }
+        let rows = log_rows(path)?
+        assert rows[0].span_id.is_empty() && rows[0].parent_span_id.is_empty()
+        for i in 1u64..3 { assert rows[i].span_id.len() == 8 && rows[i].parent_span_id == "0123abcd" }
+        // A call is never its own parent, and bad values leave no key.
+        assert rows[3].span_id == "0123abcd" && rows[3].parent_span_id.is_empty()
+        assert rows[4].span_id.is_empty() && rows[4].parent_span_id.is_empty() && rows[4].trace_id == "Run:1"
+    }
+}
+
+test "both readers agree on span fields and the widest record fits" {
+    let base = r#"{"ts":5,"tool":"bgit","cmd":"log","project":"demo","us":1,"rss_kb":2,"out_bytes":3,"est_tokens":4,"exit":0"#
+    for tail in [r#","span_id":"0123abcd"}"#, r#","parent_span_id":"0123abcd"}"#, r#","span_id":"0123abcd","parent_span_id":"abcdef01"}"#,
+        r#","parent_span_id":"0123abcd","span_id":"abcdef01"}"#, r#","span_id":"0123ABCD"}"#, r#","span_id":"0123abcde"}"#, r#","span_id":""}"#,
+        r#","span_id":5}"#, r#","span_id":null}"#, r#","span_id":"0123abcd","span_id":"0123abcd"}"#, r#","sp\u0061n_id":"0123abcd"}"#,
+        r#","selftest":true,"span_id":"0123abcd"}"#] {
+        assert same_row("$base$tail")
+    }
+    let w32 = std.text.join(["a" for _ in 0u64..32], "")
+    let w48 = std.text.join(["m" for _ in 0u64..48], "")
+    let line = event_line(TelemetryEvent {
+        ts: std.i64.MAX, tool: w32.clone(), cmd: w32.clone(), project: "$w32$w32", us: std.u64.MAX, rss_kb: std.u64.MAX,
+        out_bytes: std.u64.MAX, est_tokens: std.u64.MAX, exit: 255, model: w48.clone(), account: w48.clone(), provider: w48.clone(),
+        session: w48.clone(), worktree: w48.clone(), outcome: "expected_miss", trace_id: "$w32$w32", parent_tool: w32.clone(),
+        handle_kind: w32.clone(), cache_state: "cold", selftest: .Some(true), span_id: "0123abcd", parent_span_id: "abcdef01",
+    })
+    assert line.len() <= RECORD_CAP
+    let kept = std.json.decode<TelemetryEvent>(line)?
+    assert kept.span_id == "0123abcd" && kept.parent_span_id == "abcdef01" && kept.trace_id.len() == 64 && kept.us == std.u64.MAX
+}

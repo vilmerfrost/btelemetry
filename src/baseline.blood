@@ -1,0 +1,340 @@
+namespace btelemetry
+
+/// Running mean and population variance.
+@derive(Copy, std.Json)
+pub struct Moments {
+    pub mean: f64 = 0.0,
+    pub variance: f64 = 0.0,
+}
+
+/// What is normal for one command. Rates are fractions from 0 to 1.
+@derive(std.Json)
+pub struct BaselineEntry {
+    pub tool: str,
+    pub cmd: str,
+    pub calls: u64 = 0,
+    pub last_ts: i64 = 0,
+    pub elapsed_us: Moments = Moments {},
+    pub peak_rss_kb: Moments = Moments {},
+    pub est_tokens: Moments = Moments {},
+    pub error_rate: Moments = Moments {},
+    pub fallback_rate: Moments = Moments {},
+    pub cold_rate: Moments = Moments {},
+}
+
+/// The file beside the log. Records up to `cursor_ts` are already in the entries.
+@derive(std.Json)
+pub struct PulseBaseline {
+    pub version: u64 = 1,
+    pub cursor_ts: i64 = 0,
+    pub entries: Vec<BaselineEntry> = [],
+}
+
+/// One measure of a command that is more than three standard deviations worse than normal.
+@derive(std.Json)
+pub struct PulseAnomaly {
+    pub tool: str,
+    pub cmd: str,
+    /// `elapsed_us`, `peak_rss_kb`, `est_tokens`, `error_rate` or `fallback_rate`.
+    pub metric: str,
+    /// `critical` from six standard deviations, else `warning`.
+    pub severity: str,
+    pub baseline: f64,
+    /// Mean of the recent calls.
+    pub observed: f64,
+    pub z: f64,
+    pub calls: u64,
+    pub baseline_calls: u64,
+    pub hint: str,
+}
+
+// From this many samples on, each new one has a fixed weight, so old samples fade out.
+priv const ROLLING: u64 = 500
+// Fewer calls than this do not show what is normal.
+priv const BASELINE_MIN: u64 = 20
+priv const BASELINE_ROWS: u64 = 1024
+priv const BASELINE_BYTES: u64 = 2097152
+// A rate needs this many bad calls, because one failure proves nothing.
+priv const RATE_MIN: u64 = 3
+priv const ALARM_Z: f64 = 3.0
+priv const CRITICAL_Z: f64 = 6.0
+
+// Welford's update for sample number `n`, kept as the variance instead of the sum of squares.
+priv fn add_sample(mut m: Moments, x: f64, n: u64) {
+    let weight = 1.0 / std.num.max(std.num.min(n, ROLLING), 1).to_f64()
+    let d = x - m.mean
+    m.mean = m.mean + weight * d
+    m.variance = (1.0 - weight) * (m.variance + weight * d * d)
+}
+
+// A command that always takes the same time has no variance, and then any change would
+// alarm. So the spread is never below a share of the mean and a fixed floor.
+priv fn spread(m: Moments, share: f64, floor: f64) -> f64 {
+    std.num.max(std.f64.sqrt(m.variance), std.num.max(m.mean * share, floor))
+}
+
+// One extreme call must not make the next one look normal, so it counts as four deviations.
+priv fn add_bounded(mut m: Moments, x: f64, n: u64, share: f64, floor: f64) {
+    let top = m.mean + 4.0 * spread(m, share, floor)
+    add_sample(mut m, if n > BASELINE_MIN { std.num.min(x, top) } else { x }, n)
+}
+
+priv fn time_spread(m: Moments) -> f64 { spread(m, 0.1, 500.0) }
+priv fn rss_spread(m: Moments) -> f64 { spread(m, 0.05, 512.0) }
+priv fn token_spread(m: Moments) -> f64 { spread(m, 0.1, 16.0) }
+
+priv fn one_if(yes: bool) -> f64 { if yes { 1.0 } else { 0.0 } }
+
+priv fn index_entries(b: PulseBaseline) -> Map<str, u64> {
+    let index = Map.new<str, u64>()
+    for i in 0..b.entries.len() { index.insert(call_key(b.entries[i].tool, b.entries[i].cmd), i) }
+    move index
+}
+
+priv fn fold_event(mut b: PulseBaseline, mut index: Map<str, u64>, e: TelemetryEvent) {
+    let key = call_key(e.tool, e.cmd)
+    let at = index.lookup(key) ?? {
+        let next = b.entries.len()
+        b.entries.push(BaselineEntry { tool: e.tool.clone(), cmd: e.cmd.clone() })
+        index.insert(move key, next)
+        next
+    }
+    let n = b.entries[at].calls.saturating_add(1)
+    b.entries[at].calls = n
+    b.entries[at].last_ts = std.num.max(b.entries[at].last_ts, e.ts)
+    add_bounded(mut b.entries[at].elapsed_us, e.us.to_f64(), n, 0.1, 500.0)
+    add_bounded(mut b.entries[at].peak_rss_kb, e.rss_kb.to_f64(), n, 0.05, 512.0)
+    add_bounded(mut b.entries[at].est_tokens, e.est_tokens.to_f64(), n, 0.1, 16.0)
+    add_sample(mut b.entries[at].error_rate, one_if(is_failed_event(e)), n)
+    add_sample(mut b.entries[at].fallback_rate, one_if(is_fallback_event(e)), n)
+    add_sample(mut b.entries[at].cold_rate, one_if(e.cache_state == "cold"), n)
+}
+
+/// Adds events to a baseline in memory. Does not move `cursor_ts`.
+pub fn fold_baseline(mut b: PulseBaseline, events: Vec<TelemetryEvent>) {
+    let index = index_entries(b)
+    for e in events { fold_event(mut b, mut index, e) }
+}
+
+/// `telemetry.jsonl` has its baseline in `telemetry.baseline.json`. Empty for an empty path.
+pub fn baseline_path(log_path: str) -> str {
+    if log_path.is_empty() { return "" }
+    let stem = if log_path.ends_with(".jsonl") { log_path[0..log_path.len() - 6] } else { log_path[0..] }
+    "$stem.baseline.json"
+}
+
+priv fn is_sane(m: Moments) -> bool {
+    std.f64.is_finite(m.mean) && std.f64.is_finite(m.variance) && m.mean >= 0.0 && m.variance >= 0.0
+}
+
+priv fn is_entry(e: BaselineEntry) -> bool {
+    is_named(e.tool, e.cmd, "") && e.calls > 0 && is_sane(e.elapsed_us) && is_sane(e.peak_rss_kb) &&
+        is_sane(e.est_tokens) && is_sane(e.error_rate) && is_sane(e.fallback_rate) && is_sane(e.cold_rate)
+}
+
+/// Reads the baseline of a log. A missing, linked, damaged or newer file gives an empty one,
+/// which the next update fills from the log again.
+pub fn load_baseline(log_path: str) -> PulseBaseline needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(baseline_path(log_path), BASELINE_BYTES) ?? return PulseBaseline {}
+    let text = data.to_str() ?? return PulseBaseline {}
+    let b = std.json.decode<PulseBaseline>(text) ?? return PulseBaseline {}
+    if b.version != 1 { return PulseBaseline {} }
+    for e in b.entries { if !is_entry(e) { return PulseBaseline {} } }
+    move b
+}
+
+// A rename replaces the file, so a reader sees the old or the new one. Two updates at once
+// both start from a complete file, and the last one wins.
+priv fn save_baseline(log_path: str, b: PulseBaseline) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = baseline_path(log_path)
+    let _ = check_file(path)?
+    let out = std.sys.AtomicFile.create(path, 384u32)?
+    try { out.write_all(std.bytes.of_str(std.json.encode(b)))? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move out)
+            fail move e
+        },
+    }
+    std.sys.AtomicFile.commit(move out)?
+}
+
+// Keeps the most recently used commands, in a stable order.
+priv fn trim_entries(mut b: PulseBaseline) {
+    if b.entries.len() > BASELINE_ROWS {
+        b.entries.sort_by(|x, y| y.last_ts.cmp(x.last_ts))
+        b.entries.truncate(BASELINE_ROWS)
+    }
+    b.entries.sort_by(|x, y| first_of([x.tool.cmp(y.tool), x.cmd.cmp(y.cmd)]))
+}
+
+// One pass over the log. Records after the cursor and up to `until_ts` enter the baseline.
+// Later ones up to `now_ts` go to `recent`. Selftest records do neither.
+priv fn advance(path: str, until_ts: i64, now_ts: i64, mut recent: Vec<TelemetryEvent>) -> PulseBaseline needs { std.sys.Fs } {
+    let b = load_baseline(path)
+    if until_ts <= b.cursor_ts && now_ts <= until_ts { return move b }
+    let index = index_entries(b)
+    let cursor = b.cursor_ts
+    let newest = cursor
+    each_logged(path) { row =>
+        if row.ts > cursor && row.ts <= until_ts && !is_selftest_row(row) {
+            fold_event(mut b, mut index, event_of(row))
+            newest = std.num.max(newest, row.ts)
+        }
+        if row.ts > until_ts && row.ts <= now_ts && !is_selftest_row(row) { recent.push(event_of(row)) }
+    }
+    if newest > cursor {
+        b.cursor_ts = newest
+        trim_entries(mut b)
+        // Without the file the next call only has to read the log again.
+        try { save_baseline(path, b)? } catch { std.sys.IoError { .. } => return move b }
+    }
+    move b
+}
+
+/// Adds every new record up to `until_ts` to the baseline file and returns the baseline. Each
+/// record counts once. Records hold whole seconds, so pass a second that is already over.
+/// A file that cannot be written does not fail the call.
+pub fn update_baseline(path: str, until_ts: i64) -> PulseBaseline needs { std.sys.Fs } {
+    let recent = Vec.new<TelemetryEvent>()
+    advance(path, until_ts, until_ts, mut recent)
+}
+
+/// Compares the last `window_s` seconds with the baseline of everything before them, which it
+/// first brings up to date. The most unusual measure comes first.
+pub fn detect_anomalies(path: str, window_s: i64, now_ts: i64) -> Vec<PulseAnomaly> needs { std.sys.Fs } {
+    let recent = Vec.new<TelemetryEvent>()
+    let b = advance(path, now_ts.saturating_sub(std.num.max(window_s, 1)), now_ts, mut recent)
+    anomalies_of(b, recent)
+}
+
+priv struct Recent {
+    first: u64,
+    slowest: u64,
+    calls: u64 = 0,
+    errors: u64 = 0,
+    fallbacks: u64 = 0,
+    cold: u64 = 0,
+    us: f64 = 0.0,
+    rss: f64 = 0.0,
+    tokens: f64 = 0.0,
+    exits: Vec<ExitCount> = [],
+}
+
+priv fn add_recent(mut r: Recent, events: Vec<TelemetryEvent>, at: u64) {
+    let e = events[at]
+    r.calls += 1
+    r.us = r.us + e.us.to_f64()
+    r.rss = r.rss + e.rss_kb.to_f64()
+    r.tokens = r.tokens + e.est_tokens.to_f64()
+    if e.us > events[r.slowest].us { r.slowest = at }
+    if is_failed_event(e) {
+        r.errors += 1
+        add_exit(mut r.exits, e.exit)
+    }
+    if is_fallback_event(e) { r.fallbacks += 1 }
+    if e.cache_state == "cold" { r.cold += 1 }
+}
+
+// How far a rate is above normal. One extra good and bad call keeps a perfect record from
+// having no spread at all.
+priv fn rate_z(m: Moments, n: u64, bad: u64, calls: u64) -> f64 {
+    if bad < RATE_MIN { return 0.0 }
+    let seen = std.num.min(n, ROLLING).to_f64()
+    let p = (m.mean * seen + 1.0) / (seen + 2.0)
+    (bad.to_f64() / calls.to_f64() - p) / std.f64.sqrt(p * (1.0 - p) / calls.to_f64())
+}
+
+priv fn whole_pct(share: f64) -> str { "${std.text.fmt_f64_fixed(share * 100.0, 0)}%" }
+
+// The direct child that took the most time in the slowest call, when it took at least half.
+priv fn child_hint(events: Vec<TelemetryEvent>, slowest: u64) -> str {
+    let e = events[slowest]
+    if e.span_id.is_empty() || e.trace_id.is_empty() { return "" }
+    let top = NO_PARENT
+    for i in 0..events.len() {
+        let c = events[i]
+        if i == slowest || c.parent_span_id != e.span_id || c.trace_id != e.trace_id { continue }
+        if top == NO_PARENT || c.us > events[top].us { top = i }
+    }
+    if top == NO_PARENT || events[top].us < e.us / 2 { return "" }
+    let share = std.num.min(per_call(events[top].us, e.us), 1.0)
+    "the slowest call waited on ${call_key(events[top].tool, events[top].cmd)} (${whole_pct(share)})"
+}
+
+priv fn time_hint(b: BaselineEntry, r: Recent, events: Vec<TelemetryEvent>, memory: bool, tokens: bool) -> str {
+    let fallback = per_call(r.fallbacks, r.calls)
+    if fallback - b.fallback_rate.mean >= 0.25 {
+        return "shim fallbacks rose from ${whole_pct(b.fallback_rate.mean)} to ${whole_pct(fallback)}"
+    }
+    let cold = per_call(r.cold, r.calls)
+    if cold - b.cold_rate.mean >= 0.25 { return "cold cache calls rose from ${whole_pct(b.cold_rate.mean)} to ${whole_pct(cold)}" }
+    let child = child_hint(events, r.slowest)
+    if !child.is_empty() { return move child }
+    if tokens { return "output grew with the time" }
+    if memory { return "memory grew with the time, so check the input size" }
+    "its own time grew, with no change in cache, fallbacks, output or memory"
+}
+
+priv fn push_anomaly(mut out: Vec<PulseAnomaly>, b: BaselineEntry, calls: u64, metric: str, baseline: f64,
+    observed: f64, z: f64, move hint: str)
+{
+    if !(z > ALARM_Z) { return }
+    out.push(PulseAnomaly {
+        tool: b.tool.clone(), cmd: b.cmd.clone(), metric: metric.clone(),
+        severity: if z >= CRITICAL_Z { "critical" } else { "warning" },
+        baseline, observed, z, calls, baseline_calls: b.calls, hint: move hint,
+    })
+}
+
+priv fn score(mut out: Vec<PulseAnomaly>, b: BaselineEntry, r: Recent, events: Vec<TelemetryEvent>) {
+    let n = r.calls.to_f64()
+    let time = r.us / n
+    let rss = r.rss / n
+    let tokens = r.tokens / n
+    let time_z = (time - b.elapsed_us.mean) / time_spread(b.elapsed_us)
+    let rss_z = (rss - b.peak_rss_kb.mean) / rss_spread(b.peak_rss_kb)
+    let token_z = (tokens - b.est_tokens.mean) / token_spread(b.est_tokens)
+    let more_memory = rss_z > ALARM_Z
+    let more_output = token_z > ALARM_Z
+    if time_z > ALARM_Z {
+        push_anomaly(mut out, b, r.calls, "elapsed_us", b.elapsed_us.mean, time, time_z,
+            time_hint(b, r, events, more_memory, more_output))
+    }
+    push_anomaly(mut out, b, r.calls, "peak_rss_kb", b.peak_rss_kb.mean, rss, rss_z,
+        if more_output { "memory grew with the output" } else { "memory grew without more output" })
+    push_anomaly(mut out, b, r.calls, "est_tokens", b.est_tokens.mean, tokens, token_z,
+        "output grew, so check limits and compact flags")
+    let exits = r.exits.clone()
+    exits.sort_by(|x, y| first_of([y.calls.cmp(x.calls), x.exit.cmp(y.exit)]))
+    push_anomaly(mut out, b, r.calls, "error_rate", b.error_rate.mean, per_call(r.errors, r.calls),
+        rate_z(b.error_rate, b.calls, r.errors, r.calls),
+        if exits.is_empty() { "" } else { "most failures exit with ${exits[0].exit}" })
+    push_anomaly(mut out, b, r.calls, "fallback_rate", b.fallback_rate.mean, per_call(r.fallbacks, r.calls),
+        rate_z(b.fallback_rate, b.calls, r.fallbacks, r.calls), "a stock tool answered instead of Blood")
+}
+
+/// Compares the mean of `events` for each command with its baseline, and returns only what
+/// got worse. A command with fewer than 20 baseline calls is skipped.
+pub fn anomalies_of(b: PulseBaseline, events: Vec<TelemetryEvent>) -> Vec<PulseAnomaly> {
+    let index = Map.new<str, u64>()
+    let groups = Vec.new<Recent>()
+    for i in 0..events.len() {
+        let key = call_key(events[i].tool, events[i].cmd)
+        let at = index.lookup(key) ?? {
+            let next = groups.len()
+            groups.push(Recent { first: i, slowest: i })
+            index.insert(move key, next)
+            next
+        }
+        add_recent(mut groups[at], events, i)
+    }
+    let known = index_entries(b)
+    let out = Vec.new<PulseAnomaly>()
+    for r in groups {
+        let e = events[r.first]
+        let Option.Some(at) = known.lookup(call_key(e.tool, e.cmd)) else { continue }
+        if b.entries[at].calls >= BASELINE_MIN { score(mut out, b.entries[at], r, events) }
+    }
+    out.sort_by(|x, y| first_of([if y.z > x.z { .Greater } else if y.z < x.z { .Less } else { .Equal }, x.tool.cmp(y.tool), x.cmd.cmp(y.cmd), x.metric.cmp(y.metric)]))
+    move out
+}

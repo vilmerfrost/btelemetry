@@ -8,6 +8,37 @@ priv struct Row {
     session: [u8], worktree: [u8], outcome: [u8],
     trace_id: [u8], parent_tool: [u8], handle_kind: [u8], cache_state: [u8],
     selftest: Option<bool>,
+    span_id: [u8], parent_span_id: [u8],
+}
+
+// Calls `f` for each valid line of one generation and counts the others.
+priv fn each_row(data: std.bytes.Bytes, mut malformed: u64, f: |Row| -> ()) {
+    let pos = 0u64
+    while pos < data.len() {
+        let end = std.bytes.find_byte(data, pos, data.len(), 10)
+        let raw = data.view_range(pos, end)
+        pos = end + 1
+        let plain = ""
+        let row = read_row(raw, mut plain) ?? {
+            malformed += 1
+            continue
+        }
+        f(row)
+    }
+}
+
+priv fn owned_text(raw: [u8]) -> str { std.text.from_utf8_slice(raw) ?? "" }
+
+priv fn event_of(r: Row) -> TelemetryEvent {
+    TelemetryEvent {
+        ts: r.ts, us: r.us, rss_kb: r.rss_kb, out_bytes: r.out_bytes, est_tokens: r.est_tokens, exit: r.exit,
+        tool: owned_text(r.tool), cmd: owned_text(r.cmd), project: owned_text(r.project),
+        model: owned_text(r.model), account: owned_text(r.account), provider: owned_text(r.provider),
+        session: owned_text(r.session), worktree: owned_text(r.worktree), outcome: owned_text(r.outcome),
+        trace_id: owned_text(r.trace_id), parent_tool: owned_text(r.parent_tool),
+        handle_kind: owned_text(r.handle_kind), cache_state: owned_text(r.cache_state), selftest: r.selftest,
+        span_id: owned_text(r.span_id), parent_span_id: owned_text(r.parent_span_id),
+    }
 }
 
 priv const FALLBACK: str = "-fallback"
@@ -20,12 +51,14 @@ priv fn is_fallback(cmd: [u8]) -> bool {
     std.bytes.eq(base[base.len() - FALLBACK.len()..], FALLBACK) && (colon == cmd.len() || is_label(cmd[colon + 1..]))
 }
 
+// Only the shape. Older writers could store a name that `safe_project` now hides, and the
+// rest of that record is still good.
 priv fn is_project(raw: [u8]) -> bool {
     if raw.len() > 64 || std.bytes.eq(raw, ".") || std.bytes.eq(raw, "..") { return false }
     for c in raw {
-        if !(is_lower(c) || is_digit(c) || (c >= 'A' && c <= 'Z') || c == '-' || c == '.' || c == '_') { return false }
+        if !(is_lower(c) || is_digit(c) || is_upper(c) || c == '-' || c == '.' || c == '_') { return false }
     }
-    raw.len() < 20 || !sensitive(std.text.from_utf8_slice(raw) ?? "@")
+    true
 }
 
 // Borrow ordinary lines directly. Escaped keys must pass a full decode before
@@ -161,11 +194,21 @@ priv fn own_row(raw: [u8]) -> Option<Row> from { raw } {
     if skip_text(raw, mut at, ",\"selftest\":true") {
         selftest = .Some(true)
     }
+    let span_id = raw[0..0]
+    if skip_text(raw, mut at, ",\"span_id\":\"") {
+        span_id = quoted(raw, mut at)
+        if !is_span_id(span_id) || !skip_text(raw, mut at, "\"") { return .None }
+    }
+    let parent_span_id = raw[0..0]
+    if skip_text(raw, mut at, ",\"parent_span_id\":\"") {
+        parent_span_id = quoted(raw, mut at)
+        if !is_span_id(parent_span_id) || !skip_text(raw, mut at, "\"") { return .None }
+    }
     if at + 1 != raw.len() || raw[at] != '}' || !is_named(tool, cmd, project) { return .None }
     .Some(Row {
         ts: ts.to_i64(), us, rss_kb, out_bytes, est_tokens, exit: exit.to_u8(),
-        tool, cmd, project, model, account, provider, session, worktree, outcome,
-        trace_id, parent_tool, handle_kind, cache_state, selftest,
+        tool, cmd, project: safe_project(project), model, account, provider, session, worktree, outcome,
+        trace_id, parent_tool, handle_kind, cache_state, selftest, span_id, parent_span_id,
     })
 }
 
@@ -189,7 +232,7 @@ priv fn cursor_row_raw(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.
         tool: none, cmd: none, project: none, model: none, account: none, provider: none,
         session: none, worktree: none, outcome: none,
         trace_id: none, parent_tool: none, handle_kind: none, cache_state: none,
-        selftest: .None,
+        selftest: .None, span_id: none, parent_span_id: none,
     }
     let seen = 0u32
     let c = std.json.Cursor.new(raw)
@@ -225,6 +268,8 @@ priv fn cursor_row_raw(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.
                 row.selftest = if (try f.value.as_null()).is_ok() { .None } else { .Some(f.value.as_bool()?) }
                 524288
             },
+            7 if f.key_eq("span_id") => { row.span_id = text_of(raw, f.value, end)?; 1048576 },
+            14 if f.key_eq("parent_span_id") => { row.parent_span_id = text_of(raw, f.value, end)?; 2097152 },
             _ => 0,
         }
         if seen & bit != 0 { fail std.Malformed { at: 0 } }
@@ -235,6 +280,9 @@ priv fn cursor_row_raw(raw: [u8]) -> Row from { raw } fails { std.json.Bad, std.
     if !is_tool_token(row.parent_tool) { row.parent_tool = none }
     if !is_tool_token(row.handle_kind) { row.handle_kind = none }
     if !is_cache_state(row.cache_state) { row.cache_state = none }
+    if !is_span_id(row.span_id) { row.span_id = none }
+    if !is_span_id(row.parent_span_id) { row.parent_span_id = none }
+    row.project = safe_project(row.project)
     row
 }
 

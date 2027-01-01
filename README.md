@@ -1,4 +1,4 @@
-# btelemetry 0.4.0
+# btelemetry 0.5.0
 
 Local CLI telemetry for Blood 0.0.30 on macOS arm64 and Linux x86_64.
 The library uses Blood and one C11 shim for peak RSS. It needs no daemon,
@@ -36,6 +36,22 @@ pub fn main() fails { std.sys.IoError } {
 ```
 
 Start once. Finish once on every exit path with the CLI's actual exit code.
+`with_span` does both. It records once when the body ends, returns early or fails.
+
+```blood
+let rows = btelemetry.with_span("bgit", "log") { span =>
+    let found = search()?
+    btelemetry.add_out_bytes(mut span, found.len())
+    found
+}?
+```
+
+It returns what the body returns, and needs the last `?` only when the body can fail. A success records exit 0. A failure records exit 1
+with outcome `error` and passes on unchanged. Call `set_exit(mut span, code)` or
+`set_outcome(mut span, outcome)` in the body to record something else. A process that
+exits or traps inside the body records nothing.
+
+Without `with_span`, count the output yourself.
 Use `count_str(mut span, text)` or `add_out_bytes(mut span, n)` after a successful
 write. The optional `emit_out` callback keeps stdout access with the caller.
 Use `finish_with_bytes(span, bytes, code)` to replace the count,
@@ -57,9 +73,26 @@ in success rates and never enter `errors_only`, `by_error` or `top_failures`.
 
 ## Connect calls across tools
 
-Set `BLOODTOOLS_TRACE_ID` for the chain and `BLOODTOOLS_PARENT_TOOL` for the
-immediate caller. All recording functions read both at write time. Nonempty
-span labels take precedence. A tool can also set all four fields.
+Before a tool starts another one, it adds `span.child_env_pairs()` to the child's
+environment. That links the two calls. `Command.env` replaces the whole environment, so
+keep the other variables.
+
+```blood
+let pairs = span.child_env_pairs()
+let env = ["${p.0}=${p.1}" for p in pairs]
+for v in std.sys.Env.vars() {
+    if !pairs.any({ p => p.0 == v.0 }) { env.push("${v.0}=${v.1}") }
+}
+child.env = .Some(move env)
+```
+
+The pairs are `BLOODTOOLS_TRACE_ID` for the chain, `BLOODTOOLS_PARENT_TOOL` for the
+immediate caller and `BLOODTOOLS_PARENT_SPAN_ID` for the exact call. An inherited trace
+goes on. Without one, the call starts a new trace and keeps its ID on the span, so finish
+the same span afterwards.
+
+All recording functions read the three variables at write time. Nonempty span labels
+take precedence. A tool can also set the fields itself.
 
 ```blood
 let span = btelemetry.begin("bcode", "search")
@@ -74,6 +107,10 @@ btelemetry.finish(span, 0)
   `[A-Za-z0-9._:-]`. Use `trace_id_label` to validate it. A single dot,
   double dots, paths and common credential patterns are rejected. Long
   mixed alphanumeric runs are rejected except for hexadecimal IDs.
+- `span_id` and `parent_span_id` are 8 lowercase hex digits. `begin` makes the first one
+  and `with_parent_span_id` can set the second. Both are written only inside a trace.
+  The ID is a hash of the command and its start time. Two calls of one command that start
+  in the same clock tick get the same ID, and the call tree then also uses `parent_tool`.
 - `parent_tool` and `handle_kind` use the 32-byte tool label rules below
   with the same credential checks. Pass a kind such as `prep` or `diff`.
   Never pass handle contents or secrets. Invalid labels are omitted.
@@ -123,8 +160,8 @@ An empty value leaves no key. For an event that a program writes itself, use
 {"ts":1798537004,"tool":"btest","cmd":"pytest","project":"my-repo","us":950,"rss_kb":4112,"out_bytes":96,"est_tokens":24,"exit":1,"model":"claude-opus-5-6","account":"claude-personal","provider":"claude","session":"t3-9a374f44","worktree":"wt-wave1","outcome":"expected_red"}
 ```
 
-Lines from 0.1.0, 0.2.x and 0.3.0 stay valid. Missing optional fields
-default to empty strings. A record with no optional labels emits the exact
+Lines from 0.1.0, 0.2.x, 0.3.0 and 0.4.0 stay valid, and older readers skip the
+span keys. Missing optional fields default to empty strings. A record with no optional labels emits the exact
 bytes of version 0.1.0.
 
 Use constant tool and command names from the CLI dispatcher. **Never pass
@@ -136,12 +173,22 @@ Use `""`, `"help"` or `"version"` for calls without a subcommand.
 `detect_project(cwd)` uses the nearest directory with a `.git` file or directory,
 or the working directory outside Git. Only its last component is kept. It
 replaces characters outside ASCII letters, digits, dot, underscore and hyphen
-with underscores and limits the result to 64 bytes. Recording omits the home
-directory name when run from home. Names containing @ or common credential
-patterns are suppressed. A folder name can itself identify a person or contain
-sensitive information. Disable recording in such folders.
+with underscores and limits the result to 64 bytes.
 
-- Set `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` to skip recording.
+Recording never writes the last component of `HOME` as a project, whatever its letter
+case, trailing slashes or links, also when the home directory is itself a repository. A
+project with the same name as the home directory is hidden too. `detect_project` cannot
+read `HOME`, so a program that calls it must make that check itself.
+
+Names with @, a token prefix at the start of a word (`sk-`, `ghp_`, `glpat-`, `npm_`,
+`xox`, `AKIA` and others, in any letter case) or a run of 20 or more mixed letters and
+digits are suppressed. A scratch or fixture name keeps the part before such a run, so the
+`exclude_tmp` and selftest rules still work. Readers apply the same rule to records from
+older versions and keep the rest of the record. A folder name can still identify a person
+or contain sensitive information. Disable recording in such folders.
+
+- Set `BTELEMETRY_OFF=1`, `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` to
+  skip recording.
 - `default_log_path()` uses `BLOODTOOLS_TELEMETRY_FILE`, then
   `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl`, then
   `$HOME/.cache/bloodtools/telemetry.jsonl`. Use a dedicated file in a trusted
@@ -149,13 +196,18 @@ sensitive information. Disable recording in such folders.
 - Each event uses one `O_APPEND` write of at most 512 bytes including LF. As a
   safeguard, a longer record first shortens the project, then drops worktree,
   session, handle kind, command, provider, account, parent tool and model in
-  order. The trace ID, cache state, outcome and selftest flag stay intact. The writer
+  order. The trace ID, span IDs, cache state, outcome and selftest flag stay intact. The writer
   opens with `O_NOFOLLOW`, checks for a single-link regular file and enforces
   mode `0600`. It silently skips errors and never retries a short write.
 - Before a record would exceed 10 MiB, the writer renames the current file
-  over `.1`. There is one backup. The 20 MiB combined limit holds for serial
-  writers. With no locks, simultaneous writers can exceed the threshold or
-  race during rotation. These logs are best effort.
+  over `.1`. There is one backup. The writer first takes a non-blocking `flock` on the
+  open file and checks that the path still names that file and that it is still full. So
+  one writer rotates, and a late one cannot replace the full backup with a new log.
+- A writer that finds the lock taken does not wait. It appends to the full file, up to
+  32 KiB past the limit, and drops the record beyond that. Appends take no lock.
+- On a filesystem without `flock`, rotation works without it and can race. Versions
+  before 0.5.0 do not take the lock, so one old tool on the same log can still lose the
+  backup. Update all tools that share a log. These logs are best effort.
 
 ## Read
 
@@ -173,8 +225,8 @@ let s = btelemetry.query_stats(btelemetry.default_log_path(), btelemetry.StatsQu
 
 `query_stats(path, query, now_ts)` reads both generations once over one frozen
 inclusive `[since, until]` window. When `top_n` is `0` (unrestricted), each
-listed breakdown (`by_model`, `by_account`, `by_provider`, `by_session`, `by_day`, and
-`by_outcome`) sums to `total_calls`; when `top_n` is set, each breakdown keeps
+listed breakdown (`by_model`, `by_account`, `by_provider`, `by_session`, `by_worktree`,
+`by_day`, and `by_outcome`) sums to `total_calls`; when `top_n` is set, each breakdown keeps
 at most `top_n` rows while `total_calls` still covers all matched calls. Every
 `StatsQuery` field is optional and filters intersect.
 Readers decode escaped JSON keys before checking for duplicate fields and wrong
@@ -209,10 +261,10 @@ the excluded selftest/torture count (`selftest_excluded`) and these breakdowns:
 | Field | One row per |
 |---|---|
 | `by_tool`, `by_project` | Tool or project, with latency, RSS, output and tokens. First-seen order unless `top_n` is set. |
-| `by_cmd` | Tool and command, with errors and latency |
+| `by_cmd` | Tool and command, with errors, latency, RSS, output, tokens and `fallbacks` |
 | `by_error` | Tool and command that failed, with the error rate and the count of each exit code. `errors_only` does not distort the rate. |
 | `top_failures` | Tool, command and exit code |
-| `by_model`, `by_account`, `by_provider`, `by_session` | Model, account, provider, or session, with success and error rates, latency, tokens and shim hit rate. The empty name holds calls without attribution. |
+| `by_model`, `by_account`, `by_provider`, `by_session`, `by_worktree` | Model, account, provider, session, or worktree, with success and error rates, latency, tokens and shim hit rate. The empty name holds calls without attribution. |
 | `by_day` | UTC calendar day (`YYYY-MM-DD`) in chronological order, with latency, error rate, tokens and shim hit rate |
 | `by_outcome` | Effective outcome with call share and latency |
 | `by_trace` | Nonempty `trace_id`, with `calls`, distinct `tools` in first-seen order, `total_us`, `total_ms`, `errors` and `expected_miss` |
@@ -236,8 +288,12 @@ model, account, provider, session and trace ID within the fallback's time span.
 hide one side, so they give `.None`.
 Fallback rows without a reason come from old shims and never match an attempt.
 
-Latency uses monotonic microseconds. Peak RSS uses KiB. Percentiles use the
-exact nearest rank. Sums saturate at the unsigned limit.
+`fallbacks` on a tool, project or command counts the calls that ended in a stock tool: the
+shims' own rows, the Blood attempts that they retried, and calls with outcome `fallback`.
+
+Latency uses monotonic microseconds. Peak RSS uses KiB. Percentiles (`p50_us`, `p95_us`
+and `p99_us`) use the exact nearest rank. With fewer than 100 calls `p99_us` is the
+slowest call. Sums saturate at the unsigned limit.
 
 Use `selftest_excluded_notice(summary.selftest_excluded)` to render the
 transparent count line in text reports (`(N selftest/torture events excluded;
@@ -252,15 +308,86 @@ non-fixture worktrees (such as `/tmp/bsynth-v0701`) remain visible.
 `query_stats` with these filters. Pass zero days for all history and empty
 strings for all names.
 
+## Compare two windows
+
+```blood
+let d = btelemetry.compare_windows(path,
+    btelemetry.StatsQuery { until_ts: .Some(release_ts) },
+    btelemetry.StatsQuery { since_ts: .Some(release_ts + 1) })
+```
+
+`by_cmd` and `by_tool` hold a `baseline`, `current`, `change` and `change_pct` for
+`p50_us`, `p95_us`, `p99_us`, `p50_rss_kb`, `error_rate_pct`, `tokens_per_call` and
+`fallback_rate_pct`. Each has a `breach` flag, and rows with a breach come first.
+`breaches` counts the commands with one.
+
+By default latency, RSS and tokens must rise by 25% and by 1 ms, 1 MiB or 50 tokens.
+Rates must rise by 5 percentage points. Each window needs 5 calls, and 100 for `p99_us`.
+`compare_windows_at(path, baseline, current, limits, now_ts)` takes your own `DeltaLimits`.
+
+## Pulse: call trees and anomalies
+
+`build_turn_flamegraph(path, trace_id, now_ts)` rebuilds one trace as a call tree.
+`build_flamegraphs(path, query, now_ts)` does it for every trace in a window, slowest
+first. Encode a `TurnFlamegraph` with `std.json.encode`, or draw it with
+`render_flamegraph(graph)`:
+
+```text
+trace T  wall 500.0ms  calls 6  errors 1  peak 40.0MB  tokens 110
+cold 1 (+0us)  fallback 0 (0us)  orphans 0
+*broute plan  500.0ms (self 100.0ms)  100% ##########  2.0MB  100tok
+`- *bcomp run  400.0ms (self 100.0ms)  80% #########  2.0MB  2tok
+   |- bcode search  30.0ms (self 30.0ms)  6% #  40.0MB  2tok  cold
+   |- *bgit commit  250.0ms (self 50.0ms)  50% ######  2.0MB  2tok
+   |  `- *btest run  200.0ms (self 200.0ms)  40% #####  2.0MB  2tok  exit 1
+   `- bmerge apply  20.0ms (self 20.0ms)  4% #  2.0MB  2tok
+critical broute plan > bcomp run > bgit commit > btest run
+```
+
+- `*` marks the critical path: the slowest root, then the slowest child at each level.
+- `child_us` sums the direct children and can pass `total_us` when they ran in parallel.
+  `self_us` is the rest, never below zero.
+- A call whose named parent is not in the log is an `orphan` and becomes a root. A record
+  without a parent span links by tool name and time, and its node says `inferred`.
+- `cold_penalty_us` is the extra time of cold calls over the mean warm call of the same
+  command in the window. It is zero without a warm call to compare with.
+- `fallback_tax_us` is the time in calls that ended in a stock tool.
+- `wall_us` is exact for one root. With several it is an estimate, because records hold
+  whole seconds.
+- The window, `trace_id` and the selftest rules choose records. Every other filter
+  chooses whole turns with a matching call, so a tree never loses its parents.
+
+`detect_anomalies(path, window_s, now_ts)` compares the last seconds with everything
+before them. It returns each command whose mean time, RSS or tokens, or whose error or
+fallback rate, is more than three standard deviations worse. Each `PulseAnomaly` has a
+`metric`, `severity` (`critical` from six deviations), `baseline`, `observed`, `z` and a
+`hint` about the likely cause.
+
+- The baseline is `telemetry.baseline.json` beside `telemetry.jsonl`, with mode `0600`. It
+  holds tool and command names, counts, means and variances. Both functions that use it
+  bring it up to date first, and no process runs in between.
+- `update_baseline(path, until_ts)` adds new records up to that second. Each counts once.
+  Pass a second that is already over.
+- Old samples fade after 500 calls. One extreme call counts as four deviations at most.
+- A command needs 20 baseline calls. A rate alarm also needs 3 bad calls. The deviation is
+  at least 10% of the mean for time and tokens, 5% for RSS, and 500 µs, 512 KiB or 16
+  tokens, so a command without noise does not alarm on a small change.
+- A missing or damaged file is rebuilt from the log. A file that cannot be written costs
+  only time. Nothing here fails.
+
+`flamegraphs_of(events)`, `fold_baseline(mut baseline, events)` and
+`anomalies_of(baseline, events)` do the same work on events in memory.
+
 ## Reset
 
-- `reset_log(path)` removes both generations. It checks both names first.
+- `reset_log(path)` removes both generations and the baseline. It checks all names first.
 - `reset_tool(path, tool)` removes the records of one tool.
 - `reset_before(path, cutoff_ts)` removes records older than the cutoff.
 
 The last two return the number of removed records. They keep the bytes and order
 of all other lines, malformed ones too, and replace each file with one rename and
-mode `0600`. Writers take no lock, so an event written in the instant of that
+mode `0600`. If they removed a record, they also remove the baseline, and the next update
+rebuilds it. Appends take no lock, so an event written in the instant of that
 rename can be lost. A log that keeps being replaced fails after eight attempts.
 
 Missing logs are fine. Symlinks, multiply linked files and non-files fail with

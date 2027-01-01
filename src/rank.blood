@@ -36,7 +36,7 @@ priv fn select_nth(mut xs: [u64], k: u64) -> u64 {
 }
 
 @derive(Copy)
-priv struct Ranks { p50: u64, p95: u64 }
+priv struct Ranks { p50: u64, p95: u64, p99: u64 }
 
 // Exact nearest ranks for each group. The scratch buffer holds one copy of the samples,
 // with the groups side by side, and serves every grouping in turn.
@@ -58,15 +58,17 @@ priv fn rank_groups(samples: Vec<Sample>, rows: Vec<Tally>, mut scratch: Vec<u64
     for g in 0..rows.len() {
         let n = rows[g].calls
         if n == 0 {
-            out.push(Ranks { p50: 0, p95: 0 })
+            out.push(Ranks { p50: 0, p95: 0, p99: 0 })
             continue
         }
         let part = scratch.items.slice_mut(next[g] - n, next[g])
+        let tail = n - 1 - n / 100
         let high = n - 1 - n / 20
-        let p95 = select_nth(mut part, high)
-        // Everything left of the 95th percentile is now no larger than it.
+        let p99 = select_nth(mut part, tail)
+        // Everything left of a selected rank is now no larger than it.
+        let p95 = select_nth(mut part[0..tail + 1], high)
         let p50 = select_nth(mut part[0..high + 1], (n - 1) / 2)
-        out.push(Ranks { p50, p95 })
+        out.push(Ranks { p50, p95, p99 })
     }
     move out
 }

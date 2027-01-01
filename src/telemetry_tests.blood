@@ -167,6 +167,8 @@ test "500 finish calls persist 500 events" {
             ("BLOODTOOLS_TELEMETRY_FILE", path.clone()),
             ("BLOODTOOLS_TRACE_ID", "Wave:07"),
             ("BLOODTOOLS_PARENT_TOOL", "bprep"),
+            ("BLOODTOOLS_PARENT_SPAN_ID", "0123abcd"),
+            ("HOME", tmp.path().clone()),
         ])?
         provide { std.sys.Env.Fixed(move env) } {
             for _ in 0..500 {

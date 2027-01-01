@@ -1,0 +1,257 @@
+namespace btelemetry
+
+priv fn id_text(id: u64) -> str {
+    if id == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    push_hex(mut out, id, 8)
+    out.to_str() ?? ""
+}
+
+// A call inside trace `T`. `id` and `parent` are small numbers, and 0 means none.
+priv fn call(tool: str, cmd: str, us: u64, id: u64, parent: u64) -> TelemetryEvent {
+    let e = event(tool, cmd, 1000)
+    e.us = us
+    e.trace_id = "T"
+    e.span_id = id_text(id)
+    e.parent_span_id = id_text(parent)
+    move e
+}
+
+priv fn shape(g: TurnFlamegraph) -> str {
+    std.text.join(["${n.depth}${n.tool}" for n in g.nodes], " ")
+}
+
+// broute -> bcomp -> (bcode, bgit -> btest, bmerge), logged in the order in which calls end.
+priv fn chain() -> Vec<TelemetryEvent> {
+    let search = call("bcode", "search", 30000, 3, 2)
+    search.cache_state = "cold"
+    search.rss_kb = 40960
+    let tests = call("btest", "run", 200000, 5, 4)
+    tests.exit = 1
+    let commit = call("bgit", "commit", 250000, 4, 2)
+    let merge = call("bmerge", "apply", 20000, 6, 2)
+    let comp = call("bcomp", "run", 400000, 2, 1)
+    let plan = call("broute", "plan", 500000, 1, 0)
+    plan.est_tokens = 100
+    [move search, move tests, move commit, move merge, move comp, move plan]
+}
+
+test "a tool chain becomes one tree with exact times" {
+    let g = flamegraphs_of(chain())[0].clone()
+    assert shape(g) == "0broute 1bcomp 2bcode 2bgit 3btest 2bmerge"
+    assert g.trace_id == "T" && g.calls == 6 && g.errors == 1 && g.orphans == 0 && g.max_depth == 3
+    assert g.wall_us == 500000 && g.self_us == 500000 && g.peak_rss_kb == 40960 && g.total_est_tokens == 110
+    assert [n.self_us for n in g.nodes] == [100000u64, 100000, 30000, 50000, 200000, 20000]
+    assert [n.child_us for n in g.nodes] == [400000u64, 300000, 0, 200000, 0, 0]
+    assert g.nodes[0].tree_tokens == 110 && g.nodes[1].tree_tokens == 10 && g.nodes[1].children == 3
+    assert [g.nodes[i].tool.clone() for i in g.critical_path] == ["broute", "bcomp", "bgit", "btest"]
+    assert g.nodes[4].critical && !g.nodes[2].critical && g.nodes[2].parent == .Some(1)
+    // Cold, but no warm call to compare with.
+    assert g.cold_calls == 1 && g.cold_penalty_us == 0
+    let back = std.json.decode<TurnFlamegraph>(std.json.encode(g))?
+    assert std.json.encode(back) == std.json.encode(g) && shape(back) == shape(g)
+}
+
+test "the ASCII tree is compact and stable" {
+    let lines = render_flamegraph(flamegraphs_of(chain())[0]).trim().lines()
+    assert lines == [
+        "trace T  wall 500.0ms  calls 6  errors 1  peak 40.0MB  tokens 110",
+        "cold 1 (+0us)  fallback 0 (0us)  orphans 0",
+        "*broute plan  500.0ms (self 100.0ms)  100% ##########  2.0MB  100tok",
+        "`- *bcomp run  400.0ms (self 100.0ms)  80% #########  2.0MB  2tok",
+        "   |- bcode search  30.0ms (self 30.0ms)  6% #  40.0MB  2tok  cold",
+        "   |- *bgit commit  250.0ms (self 50.0ms)  50% ######  2.0MB  2tok",
+        "   |  `- *btest run  200.0ms (self 200.0ms)  40% #####  2.0MB  2tok  exit 1",
+        "   `- bmerge apply  20.0ms (self 20.0ms)  4% #  2.0MB  2tok",
+        "critical broute plan > bcomp run > bgit commit > btest run",
+    ]
+    let hostile = call("bgit", "log", 5, 1, 0)
+    hostile.cmd = "a\n\x1b[2J"
+    assert render_flamegraph(flamegraphs_of([move hostile])[0]).contains("bgit a??[2J")
+}
+
+test "orphans, parallel siblings, equal IDs and loops" {
+    // The parent span was never logged.
+    let g = flamegraphs_of([call("bcode", "read", 10, 2, 9), call("bgit", "log", 90, 1, 0)])[0].clone()
+    assert shape(g) == "0bgit 0bcode" || shape(g) == "0bcode 0bgit"
+    assert g.orphans == 1 && g.critical_path.len() == 1 && g.nodes[g.critical_path[0]].tool == "bgit"
+    for n in g.nodes { assert n.orphan == (n.tool == "bcode") }
+
+    // Two children of 80 in a parent of 100 must have run at the same time.
+    let p = flamegraphs_of([call("bcode", "a", 80, 2, 1), call("bcode", "b", 80, 3, 1), call("bcomp", "run", 100, 1, 0)])[0].clone()
+    assert p.nodes[0].child_us == 160 && p.nodes[0].self_us == 0 && p.wall_us == 100
+    assert [n.cmd.clone() for n in p.nodes] == ["run", "a", "b"] && p.critical_path == [0u64, 1]
+
+    // Equal span IDs: the tool name of the caller decides.
+    let child = call("bcode", "read", 5, 7, 2)
+    child.parent_tool = "bview"
+    let d = flamegraphs_of([move child, call("bgit", "log", 50, 2, 1), call("bview", "check", 60, 2, 1), call("bcomp", "run", 200, 1, 0)])[0].clone()
+    assert shape(d) == "0bcomp 1bgit 1bview 2bcode"
+
+    // Only damage can make a loop. Every call still appears once.
+    let l = flamegraphs_of([call("bgit", "a", 5, 1, 2), call("bgit", "b", 6, 2, 1), call("bgit", "c", 7, 3, 3), call("bgit", "d", 8, 4, 2)])[0].clone()
+    assert l.nodes.len() == 4 && l.calls == 4 && l.orphans == 2
+}
+
+test "any parent links give a forest with every call once" (seed: u64) {
+    let state = seed * 15485863 + 2
+    for _ in 0..200 {
+        let n = 1 + next_random(mut state) % 12
+        // Random IDs from a small range make loops, self links and equal IDs common.
+        let events = [call("bgit", "run", next_random(mut state) % 9, next_random(mut state) % 6, next_random(mut state) % 7) for _ in 0..n]
+        let g = flamegraphs_of(events)[0].clone()
+        assert g.nodes.len() == n
+        let roots = 0u64
+        for k in 0..n {
+            if g.nodes[k].parent is .Some(p) { assert p < k && g.nodes[p].depth + 1 == g.nodes[k].depth } else { roots += 1 }
+        }
+        assert roots >= 1 && g.orphans <= roots && render_flamegraph(g).lines().len() >= n
+    }
+}
+
+test "records without span IDs link by tool name and time" {
+    let inner = call("bcode", "read", 10, 0, 0)
+    inner.parent_tool = "bprep"
+    let other = call("bcode", "read", 500, 0, 0)
+    other.parent_tool = "bprep"
+    let g = flamegraphs_of([move inner, move other, call("bprep", "edit", 100, 0, 0), call("bgit", "log", 900, 0, 0)])[0].clone()
+    // The second read took longer than the only candidate, so its caller is unknown.
+    assert g.orphans == 1 && g.nodes.len() == 4
+    for i in 0..4 {
+        let n = g.nodes[i]
+        assert n.inferred == (n.total_us == 10) && n.orphan == (n.total_us == 500)
+        if n.inferred { assert n.depth == 1 && g.nodes[i - 1].tool == "bprep" }
+    }
+}
+
+test "a very deep chain needs no stack" {
+    let n = 20000u64
+    let events = Vec.with_capacity<TelemetryEvent>(n)
+    for i in 0..n { events.push(call("bcomp", "run", i + 1, n - i, n - i - 1)) }
+    let g = flamegraphs_of(events)[0].clone()
+    assert g.nodes.len() == n && g.max_depth == n - 1 && g.orphans == 0 && g.wall_us == n && g.self_us == n
+    assert g.critical_path.len() == n
+    let text = render_flamegraph(g)
+    assert text.contains("... ${n - 200} more calls") && text.len() < 60000
+}
+
+test "cold penalty and fallback tax never count time twice" {
+    let warm_a = event("bcode", "search", 999)
+    warm_a.cache_state = "warm"
+    warm_a.us = 10000
+    let warm_b = warm_a.clone()
+    warm_b.us = 20000
+    let inner = call("bcode", "search", 50000, 2, 1)
+    inner.cache_state = "cold"
+    let outer = call("bcode", "search", 60000, 1, 0)
+    outer.cache_state = "cold"
+    let g = flamegraphs_of([move warm_a, move warm_b, move inner, move outer])[0].clone()
+    // The outer call has 10 ms of its own. The mean warm call takes 15 ms.
+    assert g.cold_calls == 2 && g.nodes[1].cold_penalty_us == 35000 && g.nodes[0].cold_penalty_us == 10000 && g.cold_penalty_us == 45000
+
+    let stock = call("bgit", "status", 10000, 2, 1)
+    stock.outcome = "fallback"
+    let f = flamegraphs_of([move stock, call("bshim", "git-fallback:status", 30000, 1, 0), call("bshim", "git-fallback:log", 5000, 3, 0)])[0].clone()
+    assert f.shim_fallbacks == 3 && f.fallback_tax_us == 35000
+}
+
+test "turn time with several roots" {
+    let one = flamegraphs_of([call("bgit", "a", 10000, 1, 0), call("bgit", "b", 20000, 2, 0)])[0].clone()
+    assert one.wall_us == 30000
+    // Two 30 s calls that ended in the same second cannot have run one after another.
+    let both = flamegraphs_of([call("btest", "a", 30000000, 1, 0), call("btest", "b", 30000000, 2, 0)])[0].clone()
+    assert both.wall_us >= 30000000 && both.wall_us <= 32000000
+    assert flamegraphs_of([]).is_empty()
+}
+
+test "random trees come back exactly, also with missing records" (seed: u64) {
+    let state = seed * 104729 + 11
+    let tools = ["broute", "bcomp", "bcode", "bgit", "btest", "bmerge"]
+    for _ in 0..60 {
+        let n = 1 + next_random(mut state) % 60
+        // Parents have smaller numbers than their children. Number 0 is the root.
+        let parents = Vec.with_capacity<u64>(n)
+        for i in 0..n { parents.push(if i == 0 { 0 } else { next_random(mut state) % i }) }
+        let own = [next_random(mut state) % 1000 for _ in 0..n]
+        let total = own.clone()
+        let children = Vec.filled<u64>(n, 0)
+        let i = n
+        while i > 1 {
+            i -= 1
+            children[parents[i]] += total[i]
+            total[parents[i]] += total[i]
+        }
+        let events = Vec.with_capacity<TelemetryEvent>(n)
+        let lost = Vec.filled<bool>(n, false)
+        let damaged = next_random(mut state) % 2 == 0
+        for back in 0..n {
+            let at = n - 1 - back
+            if damaged && next_random(mut state) % 5 == 0 { lost[at] = true; continue }
+            events.push(call(tools[at % 6], "run", total[at], at + 1, if at == 0 { 0 } else { parents[at] + 1 }))
+        }
+        if events.is_empty() { continue }
+        // With parent spans the log order does not matter.
+        for a in 0..events.len() {
+            let b = next_random(mut state) % events.len()
+            let x = events[a].clone()
+            events[a] = events[b].clone()
+            events[b] = move x
+        }
+        let g = flamegraphs_of(events)[0].clone()
+        assert g.nodes.len() == events.len() && g.calls == events.len()
+        let orphans = 0u64
+        for at in 1..n { if !lost[at] && lost[parents[at]] { orphans += 1 } }
+        assert g.orphans == orphans
+        let seen = Set.new<str>()
+        let self_sum = 0u64
+        for k in 0..g.nodes.len() {
+            let node = g.nodes[k]
+            assert seen.insert(node.span_id.clone())
+            self_sum += node.self_us
+            assert node.self_us + std.num.min(node.child_us, node.total_us) == node.total_us
+            let found = false
+            for at in 0..n {
+                if id_text(at + 1) != node.span_id { continue }
+                found = true
+                assert node.total_us == total[at]
+                if !damaged { assert node.self_us == own[at] && node.child_us == children[at] }
+                if node.parent is .Some(p) {
+                    assert p < k && g.nodes[p].span_id == id_text(parents[at] + 1) && g.nodes[p].depth + 1 == node.depth
+                } else { assert at == 0 || lost[parents[at]] }
+            }
+            assert found
+        }
+        assert g.self_us == self_sum && (damaged || g.self_us == total[0])
+    }
+}
+
+test "graphs read both generations and filters keep whole turns" {
+    provide { std.sys.MemFs } {
+        let old = ""
+        let log = ""
+        let events = chain()
+        for i in 0..events.len() { if i < 3 { put(mut old, events[i]) } else { put(mut log, events[i]) } }
+        let b = call("bgit", "status", 900, 1, 0)
+        b.trace_id = "U"
+        put(mut log, b)
+        let t = call("btest", "torture-check", 9000, 1, 0)
+        t.trace_id = "V"
+        put(mut log, t)
+        put(mut log, event("bgit", "log", 1000))
+        std.sys.write_text("log.1", old)?
+        std.sys.write_text("log", log)?
+        let all = build_flamegraphs("log", StatsQuery {}, 2000)
+        assert [g.trace_id.clone() for g in all] == ["T", "U"] && all[0].calls == 6 && all[0].orphans == 0
+        // One matching call keeps its whole turn.
+        for q in [StatsQuery { tool: "btest" }, StatsQuery { errors_only: true }, StatsQuery { cold_only: true }, StatsQuery { trace_id: "T" }, StatsQuery { top_n: 1 }] {
+            let got = build_flamegraphs("log", q, 2000)
+            assert got.len() == 1 && got[0].calls == 6
+        }
+        assert build_flamegraphs("log", StatsQuery {}, 999).is_empty() && build_flamegraphs("", StatsQuery {}, 9999).is_empty()
+        assert build_flamegraphs("log", StatsQuery { only_selftest: true }, 2000)[0].trace_id == "V"
+        let Option.Some(turn) = build_turn_flamegraph("log", "T", 2000) else { assert false; return }
+        assert turn.calls == 6
+        assert build_turn_flamegraph("log", "V", 2000).is_some()
+        assert build_turn_flamegraph("log", "t", 2000).is_none() && build_turn_flamegraph("log", "", 2000).is_none()
+    }
+}
