@@ -353,7 +353,8 @@ critical broute plan > bcomp run > bgit commit > btest run
 - A call whose named parent is not in the log is an `orphan` and becomes a root. A record
   without a parent span links by tool name and time, and its node says `inferred`.
 - `cold_penalty_us` is the extra time of cold calls over the mean warm call of the same
-  command in the window. It is zero without a warm call to compare with.
+  command in the window. All warm calls weigh the same. It is zero without a warm call to
+  compare with.
 - `fallback_tax_us` is the time in calls that ended in a stock tool.
 - `wall_us` is exact for one root. With several it is an estimate, because records hold
   whole seconds.
@@ -374,11 +375,15 @@ fallback rate, is more than three standard deviations worse. Each `PulseAnomaly`
 - The window never counts as normal, also when `update_baseline` already added its records.
   The file keeps the state from before each generation of the log, and detection reads the
   records up to the window again. Only records that two rotations removed stay in for good.
+- When the newer log is emptied or removed while the backup stays, detection still reads the
+  backup again. The file keeps the means of the lost records apart. They count as history for
+  a command once its last call is older than the window.
 - `update_baseline(path, until_ts)` adds new records up to that second. Each counts once,
   also when it arrives late or shares its second with others. Pass a second that is already
   over. An earlier second than last time takes nothing out.
 - A log with other bytes than before, for example one that was emptied in place, is a new
-  log. Its records are added to the history.
+  log. Its records are added to the history. The hash covers every byte read, so a rewrite
+  in the middle that keeps the length shows as well.
 - With recording switched off, `update_baseline` does nothing and returns the stored baseline.
   `detect_anomalies` still answers, and writes no file. Both need `std.sys.Env` for this.
 - Old samples fade after 500 calls. One extreme call counts as four deviations at most.

@@ -30,10 +30,8 @@ pub struct BaselineLog {
     pub backup: bool = false,
     /// Bytes read so far. A shorter file is a new log, also with the same inode.
     pub offset: u64,
-    /// A hash of both ends of those bytes.
-    pub ends: u64,
-    /// The entries below hold this generation already, so its records do not count again.
-    pub spent: bool = false,
+    /// A hash of all those bytes.
+    pub hash: u64,
     /// The baseline before the first record of this generation.
     pub before: Vec<BaselineEntry> = [],
 }
@@ -46,6 +44,9 @@ pub struct PulseBaseline {
     pub entries: Vec<BaselineEntry> = [],
     /// The generations in the entries, the oldest first.
     pub logs: Vec<BaselineLog> = [],
+    /// What the entries hold from logs that were lost while an older generation stayed. The
+    /// `before` of the first generation does not have it.
+    pub lost: Vec<BaselineEntry> = [],
 }
 
 /// One measure of a command that is more than three standard deviations worse than normal.
@@ -71,9 +72,9 @@ priv const ROLLING: u64 = 500
 // Fewer calls than this do not show what is normal.
 priv const BASELINE_MIN: u64 = 20
 priv const BASELINE_ROWS: u64 = 1024
-// Room for three full lists of entries: the finished one and one before each generation.
+// Room for four full lists of entries: the finished, the lost and one before each generation.
 priv const BASELINE_BYTES: u64 = 4194304
-priv const BASELINE_VERSION: u64 = 2
+priv const BASELINE_VERSION: u64 = 3
 // A rate needs this many bad calls, because one failure proves nothing.
 priv const RATE_MIN: u64 = 3
 priv const ALARM_Z: f64 = 3.0
@@ -105,10 +106,66 @@ priv fn token_spread(m: Moments) -> f64 { spread(m, 0.1, 16.0) }
 
 priv fn one_if(yes: bool) -> f64 { if yes { 1.0 } else { 0.0 } }
 
-priv fn index_entries(b: PulseBaseline) -> Map<str, u64> {
+priv fn index_entries(entries: Vec<BaselineEntry>) -> Map<str, u64> {
     let index = Map.new<str, u64>()
-    for i in 0..b.entries.len() { index.insert(call_key(b.entries[i].tool, b.entries[i].cmd), i) }
+    for i in 0..entries.len() { index.insert(call_key(entries[i].tool, entries[i].cmd), i) }
     move index
+}
+
+// The weight that `n` samples keep after `more` newer ones: the product of `1 - weight` over them.
+priv fn kept_share(n: u64, more: u64) -> f64 {
+    let all = std.num.max(n.saturating_add(more), 1)
+    let faded = std.num.max(all, ROLLING) - std.num.max(n, ROLLING)
+    std.num.min(n, ROLLING).to_f64() / std.num.min(all, ROLLING).to_f64() *
+        std.f64.pow(1.0 - 1.0 / ROLLING.to_f64(), faded.to_f64())
+}
+
+priv fn join_moments(a: Moments, b: Moments, kept: f64) -> Moments {
+    let d = b.mean - a.mean
+    Moments { mean: a.mean + (1.0 - kept) * d, variance: kept * a.variance + (1.0 - kept) * (b.variance + kept * d * d) }
+}
+
+// The inverse of `join_moments`: finds `b`. Rounding must not make a result negative.
+priv fn split_moments(a: Moments, all: Moments, kept: f64) -> Moments {
+    let d = (all.mean - a.mean) / (1.0 - kept)
+    Moments {
+        mean: std.num.max(a.mean + d, 0.0),
+        variance: std.num.max((all.variance - kept * a.variance) / (1.0 - kept) - kept * d * d, 0.0),
+    }
+}
+
+priv fn zip_moments(a: BaselineEntry, b: BaselineEntry, calls: u64, kept: f64, f: |Moments, Moments, f64| -> Moments) -> BaselineEntry {
+    BaselineEntry {
+        tool: b.tool.clone(), cmd: b.cmd.clone(), calls, last_ts: std.num.max(a.last_ts, b.last_ts),
+        elapsed_us: f(a.elapsed_us, b.elapsed_us, kept), peak_rss_kb: f(a.peak_rss_kb, b.peak_rss_kb, kept),
+        est_tokens: f(a.est_tokens, b.est_tokens, kept), error_rate: f(a.error_rate, b.error_rate, kept),
+        fallback_rate: f(a.fallback_rate, b.fallback_rate, kept), cold_rate: f(a.cold_rate, b.cold_rate, kept),
+    }
+}
+
+// Adds the samples of `newer` to `entries`, except commands with a call after `until_ts`.
+priv fn join_entries(mut entries: Vec<BaselineEntry>, newer: Vec<BaselineEntry>, until_ts: i64) {
+    let index = index_entries(entries)
+    for e in newer {
+        if e.last_ts > until_ts { continue }
+        let Option.Some(at) = index.lookup(call_key(e.tool, e.cmd)) else { entries.push(e.clone()); continue }
+        let n = entries[at].calls
+        let sum = zip_moments(entries[at], e, n.saturating_add(e.calls), kept_share(n, e.calls), join_moments)
+        entries[at] = move sum
+    }
+}
+
+// The samples that `all` has on top of `before`.
+priv fn added_entries(before: Vec<BaselineEntry>, all: Vec<BaselineEntry>) -> Vec<BaselineEntry> {
+    let index = index_entries(before)
+    let out = Vec.new<BaselineEntry>()
+    for e in all {
+        let Option.Some(at) = index.lookup(call_key(e.tool, e.cmd)) else { out.push(e.clone()); continue }
+        let n = before[at].calls
+        let more = e.calls.saturating_sub(n)
+        if more > 0 { out.push(zip_moments(before[at], e, more, kept_share(n, more), split_moments)) }
+    }
+    move out
 }
 
 priv fn fold_event(mut b: PulseBaseline, mut index: Map<str, u64>, e: TelemetryEvent) {
@@ -132,7 +189,7 @@ priv fn fold_event(mut b: PulseBaseline, mut index: Map<str, u64>, e: TelemetryE
 
 /// Adds events to a baseline in memory. Does not move `cursor_ts`.
 pub fn fold_baseline(mut b: PulseBaseline, events: Vec<TelemetryEvent>) {
-    let index = index_entries(b)
+    let index = index_entries(b.entries)
     for e in events { fold_event(mut b, mut index, e) }
 }
 
@@ -155,6 +212,7 @@ priv fn is_entry(e: BaselineEntry) -> bool {
 priv fn is_baseline(b: PulseBaseline) -> bool {
     if b.version != BASELINE_VERSION || b.entries.is_empty() || b.logs.is_empty() || b.logs.len() > 2 { return false }
     for e in b.entries { if !is_entry(e) { return false } }
+    for e in b.lost { if !is_entry(e) { return false } }
     for g in b.logs { for e in g.before { if !is_entry(e) { return false } } }
     true
 }
@@ -184,12 +242,12 @@ priv fn save_baseline(log_path: str, b: PulseBaseline) needs { std.sys.Fs } fail
 }
 
 // Keeps the most recently used commands, in a stable order.
-priv fn trim_entries(mut b: PulseBaseline) {
-    if b.entries.len() > BASELINE_ROWS {
-        b.entries.sort_by(|x, y| y.last_ts.cmp(x.last_ts))
-        b.entries.truncate(BASELINE_ROWS)
+priv fn trim_entries(mut entries: Vec<BaselineEntry>) {
+    if entries.len() > BASELINE_ROWS {
+        entries.sort_by(|x, y| y.last_ts.cmp(x.last_ts))
+        entries.truncate(BASELINE_ROWS)
     }
-    b.entries.sort_by(|x, y| first_of([x.tool.cmp(y.tool), x.cmd.cmp(y.cmd)]))
+    entries.sort_by(|x, y| first_of([x.tool.cmp(y.tool), x.cmd.cmp(y.cmd)]))
 }
 
 // One generation of the log, read through a single descriptor, so the bytes belong to the inode.
@@ -214,19 +272,19 @@ priv fn read_generations(path: str) -> Vec<LogFile> needs { std.sys.Fs } {
     move out
 }
 
-// A hash of both ends of `data`. A filesystem can give the inode of a removed log to the next
-// one, and a log can be emptied in place. Neither keeps these bytes.
+// A filesystem can give the inode of a removed log to the next one, and a log can be emptied or
+// rewritten in place. Every byte counts, because a rewrite can keep the length and both ends.
+// The result is stored, so it must not depend on the toolchain.
 @overflow(wrap)
-priv fn ends_hash(data: [u8]) -> u64 {
+priv fn log_hash(data: [u8]) -> u64 {
     let h = 14695981039346656037u64
-    for c in data[0..std.num.min(data.len(), 1024)] { h = (h ^ c.to_u64()) * 1099511628211 }
-    for c in data[data.len().saturating_sub(1024)..] { h = (h ^ c.to_u64()) * 1099511628211 }
+    for c in data { h = (h ^ c.to_u64()) * 1099511628211 }
     h
 }
 
 // The bytes read before are still there, so the file has only grown since.
 priv fn has_grown(g: BaselineLog, f: LogFile) -> bool {
-    g.offset <= f.data.len() && g.ends == ends_hash(f.data.view_range(0, g.offset))
+    g.offset <= f.data.len() && g.hash == log_hash(f.data.view_range(0, g.offset))
 }
 
 // Which of `logs` each file is. A rotation keeps the inode and changes the name. A tool that
@@ -249,26 +307,35 @@ priv fn known_logs(logs: Vec<BaselineLog>, files: Vec<LogFile>) -> Vec<Option<u6
 // The baseline of every record up to `until_ts`, whatever `b` already holds. A fold cannot be
 // undone, so this starts from the state before the oldest known generation and reads the
 // records again. That counts each one once in any time order, and leaves out later ones that
-// `b` has in it. Only when a known generation is gone do the finished entries count as history.
+// `b` has in it. Only records that no file holds any more come from `b`: those of an older
+// generation are in the state before the next one, and those of a newer one are in `lost`.
+// The finished entries count as history only when every known generation is gone.
 priv fn baseline_until(b: PulseBaseline, files: Vec<LogFile>, until_ts: i64) -> PulseBaseline {
     let known = known_logs(b.logs, files)
     let first = b.logs.len()
     for k in known { if k is .Some(i) { first = std.num.min(first, i) } }
-    let whole = first < b.logs.len()
-    for i in first..b.logs.len() { if !known.contains(.Some(i)) { whole = false } }
     let out = PulseBaseline {
         cursor_ts: b.cursor_ts,
-        entries: if whole { b.logs[first].before.clone() } else { b.entries.clone() },
+        entries: if first < b.logs.len() { b.logs[first].before.clone() } else { b.entries.clone() },
+    }
+    if first == 0 && !b.logs.is_empty() {
+        out.lost = b.lost.clone()
+        // There are at most two generations, so only the last one can be lost here.
+        let last = b.logs.len() - 1
+        if !known.contains(.Some(last)) {
+            join_entries(mut out.lost, added_entries(b.logs[last].before, b.entries), std.i64.MAX)
+            trim_entries(mut out.lost)
+        }
     }
     for i in 0..files.len() {
         let f = files[i]
-        let spent = if known[i] is .Some(k) { !whole || b.logs[k].spent } else { false }
         out.logs.push(BaselineLog {
-            dev: f.dev, inode: f.inode, backup: f.backup, offset: f.data.len(), ends: ends_hash(f.data), spent,
+            dev: f.dev, inode: f.inode, backup: f.backup, offset: f.data.len(), hash: log_hash(f.data),
             before: out.entries.clone(),
         })
-        if spent { continue }
-        let index = index_entries(out)
+        // After the first `before`, so that a generation lost later can join the same list.
+        if i == 0 { join_entries(mut out.entries, out.lost, until_ts) }
+        let index = index_entries(out.entries)
         let newest = out.cursor_ts
         let malformed = 0u64
         each_row(f.data, mut malformed) { row =>
@@ -278,7 +345,7 @@ priv fn baseline_until(b: PulseBaseline, files: Vec<LogFile>, until_ts: i64) -> 
             }
         }
         out.cursor_ts = newest
-        trim_entries(mut out)
+        trim_entries(mut out.entries)
     }
     move out
 }
@@ -463,7 +530,7 @@ pub fn anomalies_of(b: PulseBaseline, events: Vec<TelemetryEvent>) -> Vec<PulseA
         }
         add_recent(mut groups[at], events, i)
     }
-    let known = index_entries(b)
+    let known = index_entries(b.entries)
     let out = Vec.new<PulseAnomaly>()
     for r in groups {
         let e = events[r.first]

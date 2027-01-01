@@ -155,6 +155,21 @@ test "cold penalty and fallback tax never count time twice" {
     assert f.shim_fallbacks == 3 && f.fallback_tax_us == 35000
 }
 
+test "cold penalty uses the exact mean of all warm calls" {
+    let warm = event("bcode", "search", 999)
+    warm.cache_state = "warm"
+    warm.us = 10000
+    let events = [warm.clone() for _ in 0u64..500]
+    warm.us = 2515000
+    events.push(move warm)
+    let cold = call("bcode", "search", 20000, 1, 0)
+    cold.cache_state = "cold"
+    events.push(move cold)
+    // The sum is 7515000 over 501 calls. A mean that fades old calls gives 15010.
+    let g = flamegraphs_of(events)[0].clone()
+    assert g.cold_calls == 1 && g.cold_penalty_us == 5000 && g.nodes[0].cold_penalty_us == 5000
+}
+
 test "turn time with several roots" {
     let one = flamegraphs_of([call("bgit", "a", 10000, 1, 0), call("bgit", "b", 20000, 2, 0)])[0].clone()
     assert one.wall_us == 30000

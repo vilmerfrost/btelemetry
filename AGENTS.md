@@ -53,8 +53,10 @@ symbols with `blood show` and check `blood map --hotspots`.
   counts once, and a file error must never reach the caller. Never choose
   records by comparing times with the last update: late ones and equal seconds
   get lost. A fold cannot be undone, so `baseline_until` starts from the state
-  before a log generation, and the detection window stays out of it. Write no
-  baseline when `is_opted_out`. Raise `BASELINE_VERSION` with the file layout.
+  before the oldest log generation on disk, and the detection window stays out
+  of it. Never fold that generation for good while its file is still there. When
+  only the newer one is gone, its share goes to `lost`. Write no baseline when
+  `is_opted_out`. Raise `BASELINE_VERSION` with the file layout.
 - `retry_label` mirrors the retry rules of the bloodtools shims. Change both
   together.
 - Use isolated temporary logs for tests. Update the README and regression

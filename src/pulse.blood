@@ -152,19 +152,22 @@ priv fn turn_wall(events: Vec<TelemetryEvent>, parents: Vec<u64>) -> u64 {
     std.num.max(longest, std.num.min(sum, extent))
 }
 
-// Mean warm time for each command.
-priv fn add_warm(mut warm: Map<str, Moments>, mut counts: Map<str, u64>, e: TelemetryEvent) {
+// All warm calls of one command. A rolling mean would leave the real one after 500 calls.
+@derive(Copy)
+priv struct WarmTime {
+    sum: u64 = 0,
+    count: u64 = 0,
+}
+
+priv fn add_warm(mut warm: Map<str, WarmTime>, e: TelemetryEvent) {
     if e.cache_state != "warm" { return }
     let key = call_key(e.tool, e.cmd)
-    let n = (counts.lookup(key) ?? 0) + 1
-    let m = warm.lookup(key) ?? Moments {}
-    add_sample(mut m, e.us.to_f64(), n)
-    warm.insert(key.clone(), m)
-    counts.insert(move key, n)
+    let w = warm.lookup(key) ?? WarmTime {}
+    warm.insert(move key, WarmTime { sum: w.sum.saturating_add(e.us), count: w.count + 1 })
 }
 
 // Every walk here is a loop, so a very deep chain cannot overflow the stack.
-priv fn turn_of(trace_id: str, events: Vec<TelemetryEvent>, warm: Map<str, Moments>) -> TurnFlamegraph {
+priv fn turn_of(trace_id: str, events: Vec<TelemetryEvent>, warm: Map<str, WarmTime>) -> TurnFlamegraph {
     let inferred = Vec.filled<bool>(events.len(), false)
     let parents = link_parents(events, mut inferred)
     // Sibling lists in log order, built from the end.
@@ -230,7 +233,7 @@ priv fn turn_of(trace_id: str, events: Vec<TelemetryEvent>, warm: Map<str, Momen
 }
 
 // Children come after their parent, so one pass from the end sums every subtree.
-priv fn finish_turn(mut g: TurnFlamegraph, warm: Map<str, Moments>) {
+priv fn finish_turn(mut g: TurnFlamegraph, warm: Map<str, WarmTime>) {
     let slowest = Vec.filled<u64>(g.nodes.len(), NO_PARENT)
     let root = NO_PARENT
     let i = g.nodes.len()
@@ -242,9 +245,9 @@ priv fn finish_turn(mut g: TurnFlamegraph, warm: Map<str, Moments>) {
         g.self_us = g.self_us.saturating_add(own)
         if g.nodes[i].cache_state == "cold" {
             g.cold_calls += 1
-            if warm.lookup(call_key(g.nodes[i].tool, g.nodes[i].cmd)) is .Some(m) {
+            if warm.lookup(call_key(g.nodes[i].tool, g.nodes[i].cmd)) is .Some(w) {
                 // Never more than its own time, so nested cold calls do not count twice.
-                let extra = std.num.min(us.saturating_sub(m.mean.to_u64()), own)
+                let extra = std.num.min(us.saturating_sub(w.sum / w.count), own)
                 g.nodes[i].cold_penalty_us = extra
                 g.cold_penalty_us = g.cold_penalty_us.saturating_add(extra)
             }
@@ -269,12 +272,11 @@ priv struct Turns {
     names: Vec<str> = [],
     events: Vec<Vec<TelemetryEvent>> = [],
     wanted: Vec<bool> = [],
-    warm: Map<str, Moments> = Map.new(),
-    warm_counts: Map<str, u64> = Map.new(),
+    warm: Map<str, WarmTime> = Map.new(),
 }
 
 priv fn add_turn_event(mut t: Turns, move e: TelemetryEvent, wanted: bool) {
-    add_warm(mut t.warm, mut t.warm_counts, e)
+    add_warm(mut t.warm, e)
     if e.trace_id.is_empty() { return }
     let at = t.index.lookup(e.trace_id) ?? {
         let id = t.names.len()

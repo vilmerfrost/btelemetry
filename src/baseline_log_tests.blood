@@ -45,6 +45,88 @@ test "an update never hides a regression in the window" {
     }
 }
 
+test "losing the new log never hides the spike in its backup" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        // The new log was not in the baseline yet, or it was, with a call inside the window.
+        for (until, n) in [(999i64, 1i64), (1001, 1), (1100, 100)] {
+            for remove in [false, true] {
+                reset_log("log")?
+                std.sys.write_text("log", spike_log())?
+                let want = std.json.encode(detect_anomalies("log", 100, 1000))
+                assert update_baseline("log", 999).entries[0].calls == 119
+                std.sys.Fs.rename("log", "log.1")?
+                let text = ""
+                put_calls(mut text, n, 1001, 20000)
+                std.sys.write_text("log", text)?
+                let counted = if until == 999 { 0 } else { n.to_u64() }
+                assert update_baseline("log", until).entries[0].calls >= 119 + counted
+                if remove { std.sys.Fs.remove("log")? } else { std.sys.write_text("log", "")? }
+                let total = 120 + counted
+                for _ in 0u64..2 {
+                    let found = detect_anomalies("log", 100, 1000)
+                    assert metrics(found) == ["elapsed_us"] && found[0].calls == 100 && found[0].baseline_calls == 20
+                    assert std.json.encode(found) == want
+                    assert update_baseline("log", 1100).entries[0].calls == total
+                }
+                // The next log is lost as well, and then the backup goes the normal way.
+                for k in 1u64..=2 {
+                    text = ""
+                    put_calls(mut text, 1, 1100 + k.to_i64(), 20000)
+                    std.sys.write_text("log", text)?
+                    for _ in 0u64..2 { assert update_baseline("log", 1200).entries[0].calls == total + k }
+                    assert std.json.encode(detect_anomalies("log", 100, 1000)) == want
+                }
+                std.sys.Fs.rename("log", "log.1")?
+                for _ in 0u64..2 { assert update_baseline("log", 1200).entries[0].calls == total + 2 }
+                assert load_baseline("log").lost.is_empty()
+            }
+        }
+    }
+}
+
+test "samples taken out of a baseline give it back when they return" (seed: u64) {
+    let state = seed * 7919 + 13
+    for (n, more) in [(1u64, 1u64), (30, 1), (40, 300), (499, 2), (450, 400), (700, 1), (900, 2000)] {
+        let all = PulseBaseline {}
+        fold_baseline(mut all, steady_run(mut state, n, 1))
+        let before = all.entries.clone()
+        fold_baseline(mut all, steady_run(mut state, more, 5000))
+        fold_baseline(mut all, [event("bcode", "read", 9000)])
+        let added = added_entries(before, all.entries)
+        assert added.len() == 2 && added[0].calls == more && added[1].calls == 1
+        assert added[0].elapsed_us.mean > 70000.0 && added[0].elapsed_us.mean < 130000.0
+        let back = before.clone()
+        join_entries(mut back, added, 9000)
+        assert back.len() == 2 && back[0].calls == n + more && back[0].last_ts == all.entries[0].last_ts
+        for (a, b) in [(back[0].elapsed_us, all.entries[0].elapsed_us), (back[0].peak_rss_kb, all.entries[0].peak_rss_kb), (back[0].est_tokens, all.entries[0].est_tokens)] {
+            assert near(a.mean, b.mean) && near(a.variance, b.variance)
+        }
+        // Nothing was added, or only calls from the window.
+        assert added_entries(all.entries, all.entries).is_empty()
+        let same = before.clone()
+        join_entries(mut same, added, 4999)
+        assert std.json.encode(same) == std.json.encode(before)
+    }
+}
+
+test "a rewrite in the middle of a log makes it a new log" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let text = ""
+        put_calls(mut text, 60, 100, 10000)
+        std.sys.write_text("log", text)?
+        for _ in 0u64..2 { assert update_baseline("log", 200).entries[0].calls == 60 }
+        // The same length, and the same first and last 2 KiB.
+        let other = ""
+        put_calls(mut other, 30, 100, 10000)
+        put_calls(mut other, 1, 130, 20000)
+        put_calls(mut other, 29, 131, 10000)
+        assert other.len() == text.len() && other != text && other[0..2048] == text[0..2048]
+        assert other[other.len() - 2048..other.len()] == text[text.len() - 2048..text.len()]
+        std.sys.write_text("log", other)?
+        for _ in 0u64..2 { assert update_baseline("log", 200).entries[0].calls == 120 }
+    }
+}
+
 test "history outlives the log that held it" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         // Each round rotates, so the first records are gone from the third round on.

@@ -191,13 +191,18 @@ test "a bad baseline file is rebuilt and a linked one is left alone" {
         for e in steady_run(mut state, 30, 1) { put(mut text, e) }
         std.sys.write_text(path, text)?
         // The last ones have a position in the log without entries, or entries without a position.
-        let logs = r#""logs":[{"dev":1,"inode":2,"offset":3,"ends":4}]}"#
-        for bad in ["", "{", "[]", "å", r#"{"version":3,"cursor_ts":99,"entries":[]}"#,
-            "${r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"/x","cmd":"","calls":1}],"#}$logs",
-            "${r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1,"elapsed_us":{"mean":-5.0,"variance":0.0}}],"#}$logs",
-            r#"{"version":1,"cursor_ts":99,"entries":[]}"#, r#"{"version":2,"cursor_ts":99,"entries":[]}"#,
-            "${r#"{"version":2,"cursor_ts":0,"entries":[],"#}$logs", "${r#"{"version":2,"cursor_ts":99,"entries":[],"#}$logs",
-            r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1}]}"#] {
+        let logs = r#""logs":[{"dev":1,"inode":2,"offset":3,"hash":4}]}"#
+        let good = r#"{"version":3,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1}],"#
+        std.sys.write_text(file, "$good$logs")?
+        assert load_baseline(path).cursor_ts == 99
+        for bad in ["", "{", "[]", "å", r#"{"version":4,"cursor_ts":99,"entries":[]}"#,
+            "${r#"{"version":3,"cursor_ts":99,"entries":[{"tool":"/x","cmd":"","calls":1}],"#}$logs",
+            "${r#"{"version":3,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1,"elapsed_us":{"mean":-5.0,"variance":0.0}}],"#}$logs",
+            "$good${r#""lost":[{"tool":"/x","cmd":"","calls":1}],"#}$logs",
+            r#"{"version":2,"cursor_ts":99,"entries":[]}"#, r#"{"version":3,"cursor_ts":99,"entries":[]}"#,
+            "${r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1}],"#}$logs",
+            "${r#"{"version":3,"cursor_ts":0,"entries":[],"#}$logs", "${r#"{"version":3,"cursor_ts":99,"entries":[],"#}$logs",
+            r#"{"version":3,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1}]}"#] {
             std.sys.Fs.write(file, std.bytes.of_str(bad))?
             assert update_baseline(path, 30).entries[0].calls == 30
             assert load_baseline(path).cursor_ts == 30
