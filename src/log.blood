@@ -1,9 +1,13 @@
 namespace btelemetry
 
 priv const LOG_CAP: u64 = 10485760
-// How far past the cap writers may append while another one rotates. It stays well below
-// the 64 KiB that readers allow past the cap, so 64 writers can overshoot it at once.
+// How far past the cap the log may end while another writer rotates it. Readers allow
+// 64 KiB, so they can always open the file.
 priv const LOG_SLACK: u64 = 32768
+// The part of the slack for writes that are under way. Writers check the size and then
+// append without a lock, so a margin of one record lets parallel ones end past the slack.
+// This is room for 32 of the longest records at once.
+priv const LOG_MARGIN: u64 = 16384
 
 priv fn check_file(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = try { std.sys.Fs.stat(path)? } catch {
@@ -55,7 +59,7 @@ priv fn append_line(path: str, line: str) needs { std.sys.Fs, std.os.Libc }
         let fits = st.len <= LOG_CAP - line.len()
         if !fits && rotate(path, fd, line.len())? { continue }
         // Another writer is rotating this file. Append to it instead of waiting.
-        if !fits && st.len > LOG_CAP + LOG_SLACK { return }
+        if !fits && st.len > LOG_CAP + LOG_SLACK - LOG_MARGIN { return }
         // A short write is a dropped record. Never interleave a second write.
         let _ = std.os.Libc.write(raw, line)?
         return

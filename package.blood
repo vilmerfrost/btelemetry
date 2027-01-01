@@ -3,7 +3,7 @@ Package {
     version: "0.5.0"
     toolchain: "0.0.30"
     caps: [.Clock, .Env, .Fs]
-    test_caps: [.Stdio]
+    test_caps: [.Stdio, .Scheduler]
     ffi: Ffi {
         symbols: ["btelemetry_peak_rss_kb", "getcwd"]
         common: Link { c_sources: ["src/rss.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"] }

@@ -9,5 +9,6 @@ readers. Exclude selftest and torture runs from production summaries by default
 (`selftest_excluded`, `include_selftest`, `only_selftest`). Use only explicit
 cold calls for the strict 1000 ms default SLA. Keep `expected_miss` visible in
 outcomes and traces and exclude it from errors. `src/pulse.blood` builds the call
-trees and `src/baseline.blood` finds anomalies. Verify both targets, the 500-write
+trees and `src/baseline.blood` finds anomalies. An update must never hide a regression
+that is still in the detection window. Verify both targets, the 500-write
 benchmark and rotation with many processes before publishing.

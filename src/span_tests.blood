@@ -67,6 +67,31 @@ test "the home directory name never becomes a project" {
     }
 }
 
+test "a home path that goes up from a link hides the real directory name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let home = "$root/people/janedoe"
+        std.sys.Fs.make_dir_all("$home/inner/deep")?
+        std.sys.Fs.make_dir_all("$home/app")?
+        std.sys.Fs.symlink("$home/inner", "$root/alias")?
+        std.sys.Fs.symlink("alias/deep", "$root/chain")?
+        std.sys.Fs.symlink(home, "$root/me")?
+        provide { std.sys.Env.Test } {
+            for value in ["$root/alias/..", "$root/alias/../", "$root/alias/..///", "$root//alias/.././/", "$root/chain/../..//",
+                "$root/me///", "$root/me/app/..//", "$home/inner/../"] {
+                std.sys.Env.Test.set("HOME", value)
+                assert project_outside_home(home).is_empty()
+                assert project_outside_home("$home/app") == "app" && project_outside_home("$home/inner") == "inner"
+            }
+            // A home that does not exist still hides its own name.
+            std.sys.Env.Test.set("HOME", "$root/gone/../janedoe//")
+            assert project_outside_home(home).is_empty()
+        }
+    }
+}
+
 // Token bodies are random and the prefixes are joined here, so the source holds no token.
 test "no generated credential reaches a project name" (seed: u64) {
     let state = seed * 7919 + 3
@@ -167,6 +192,30 @@ test "a busy rotation appends at once and a stale writer keeps the backup" {
             std.sys.Fs.remove(path)?
             assert rotate(path, stale, 100)?
             assert std.sys.Fs.stat("$path.1")?.len == LOG_CAP + LOG_SLACK + 1
+        }
+    }
+}
+
+test "parallel writers never pass the limit while the lock is taken" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        for size in [200u64, RECORD_CAP] {
+            let text = std.text.join(["x" for _ in 1..size], "")
+            text.push("\n")
+            let holder = std.sys.Fs.open(path, .ReadWriteCreate)?
+            defer std.sys.Fs.close(move holder)?
+            std.os.flock(holder, .ExclusiveNonBlocking)?
+            for _ in 0u64..5 {
+                std.sys.Fs.truncate(holder, LOG_CAP)?
+                std.tasks.for_n_unordered(1024, 64) { _i =>
+                    try { append_line(path, text)? } catch { std.sys.IoError { .. } => return, std.os.Errno { .. } => return }
+                }
+                let past = std.sys.Fs.stat(path)?.len - LOG_CAP
+                std.sys.Stdio.eprintln("held lock record=$size past_cap=$past")
+                assert past <= 32768 && past > 16384 && past % size == 0 && !std.sys.Fs.exists("$path.1")?
+            }
         }
     }
 }

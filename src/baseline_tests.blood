@@ -137,7 +137,7 @@ test "one spike does not hide the next one and short histories stay quiet" {
 }
 
 test "updates count each record once across rotation and keep the file private" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.with_prefix("telemetry")?
         defer std.r#test.TempDir.close(move tmp)?
         let path = tmp.join("telemetry.jsonl")?
@@ -148,7 +148,7 @@ test "updates count each record once across rotation and keep the file private" 
         let hidden = event("btest", "torture-check", 5)
         put(mut text, hidden)
         std.sys.write_text(path, text)?
-        let file = tmp.join("telemetry.baseline.json")?
+        let file = tmp.join("telemetry.jsonl.baseline.json")?
         assert baseline_path(path) == file && baseline_path("") == "" && baseline_path("events") == "events.baseline.json"
 
         let b = update_baseline(path, 40)
@@ -177,11 +177,11 @@ test "updates count each record once across rotation and keep the file private" 
         assert !std.sys.Fs.exists(file)? && update_baseline(path, 100).entries[0].calls == 51
         reset_log(path)?
         assert !std.sys.Fs.exists(file)? && std.sys.Fs.list(tmp.path())?.is_empty()
-    }
+    } }
 }
 
 test "a bad baseline file is rebuilt and a linked one is left alone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { provide { std.sys.Env.Test } {
         let tmp = std.r#test.TempDir.with_prefix("telemetry")?
         defer std.r#test.TempDir.close(move tmp)?
         let path = tmp.join("log")?
@@ -190,9 +190,14 @@ test "a bad baseline file is rebuilt and a linked one is left alone" {
         let text = ""
         for e in steady_run(mut state, 30, 1) { put(mut text, e) }
         std.sys.write_text(path, text)?
-        for bad in ["", "{", "[]", "å", r#"{"version":2,"cursor_ts":99,"entries":[]}"#,
-            r#"{"version":1,"cursor_ts":99,"entries":[{"tool":"/x","cmd":"","calls":1}]}"#,
-            r#"{"version":1,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1,"elapsed_us":{"mean":-5.0,"variance":0.0}}]}"#] {
+        // The last ones have a position in the log without entries, or entries without a position.
+        let logs = r#""logs":[{"dev":1,"inode":2,"offset":3,"ends":4}]}"#
+        for bad in ["", "{", "[]", "å", r#"{"version":3,"cursor_ts":99,"entries":[]}"#,
+            "${r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"/x","cmd":"","calls":1}],"#}$logs",
+            "${r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1,"elapsed_us":{"mean":-5.0,"variance":0.0}}],"#}$logs",
+            r#"{"version":1,"cursor_ts":99,"entries":[]}"#, r#"{"version":2,"cursor_ts":99,"entries":[]}"#,
+            "${r#"{"version":2,"cursor_ts":0,"entries":[],"#}$logs", "${r#"{"version":2,"cursor_ts":99,"entries":[],"#}$logs",
+            r#"{"version":2,"cursor_ts":99,"entries":[{"tool":"bgit","cmd":"","calls":1}]}"#] {
             std.sys.Fs.write(file, std.bytes.of_str(bad))?
             assert update_baseline(path, 30).entries[0].calls == 30
             assert load_baseline(path).cursor_ts == 30
@@ -204,11 +209,11 @@ test "a bad baseline file is rebuilt and a linked one is left alone" {
         assert update_baseline(path, 30).entries[0].calls == 30
         assert std.sys.Fs.read_text(target)? == "keep" && std.sys.Fs.lstat(file)?.kind is .Symlink
         assert update_baseline(tmp.join("missing")?, 30).entries.is_empty()
-    }
+    } }
 }
 
 test "detection compares the last window with everything before it" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
         let state = 4u64
         let text = ""
         for e in steady_run(mut state, 100, 1) { put(mut text, e) }

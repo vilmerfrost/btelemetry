@@ -503,17 +503,26 @@ priv fn project_end(base: str) -> u64 needs { std.sys.Fs } {
 // directory itself cannot bring it into the log.
 priv fn project_outside_home(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let name = project_at(cwd)
-    let home = std.sys.Env.var("HOME") ?? ""
+    let home = trim_slashes(std.sys.Env.var("HOME") ?? "")
     if name.is_empty() || home.is_empty() { return move name }
-    let base = std.path.normalize(home)
-    if is_home_name(name, base) { return "" }
-    // getcwd returns no links, so a directory below HOME proves that HOME is not a link.
-    // Skip the file call then: a home directory on a network can be slow.
-    if cwd.len() > base.len() && cwd.starts_with(base) && cwd.byte(base.len()) == '/' { return move name }
-    // A home that is itself a link has another name on disk.
-    let linked = (try std.sys.Fs.lstat(base)) is .Ok(st) && st.kind is .Symlink
-    if linked && is_home_name(name, std.sys.Fs.resolve(base) ?? "") { return "" }
+    // Folding `link/..` as text gives the parent of the link and not of its target, so only
+    // the file system can say which directory a path with `..` names.
+    if !has_double_dot(home) {
+        let base = std.path.normalize(home)
+        if is_home_name(name, base) { return "" }
+        // getcwd returns no links, so a directory below HOME proves that HOME is not a link.
+        // Skip the file call then: a home directory on a network can be slow.
+        if cwd.len() > base.len() && cwd.starts_with(base) && cwd.byte(base.len()) == '/' { return move name }
+    }
+    if is_home_name(name, std.sys.Fs.resolve(home) ?? std.path.normalize(home)) { return "" }
     move name
+}
+
+// Without the slashes at the end. The root directory gives nothing.
+priv fn trim_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
 }
 
 priv fn is_home_name(name: str, home: str) -> bool {

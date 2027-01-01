@@ -176,7 +176,8 @@ replaces characters outside ASCII letters, digits, dot, underscore and hyphen
 with underscores and limits the result to 64 bytes.
 
 Recording never writes the last component of `HOME` as a project, whatever its letter
-case, trailing slashes or links, also when the home directory is itself a repository. A
+case, trailing slashes, links or `..` parts, also when the home directory is itself a
+repository. The file system resolves the path, so `link/..` means the parent of the target. A
 project with the same name as the home directory is hidden too. `detect_project` cannot
 read `HOME`, so a program that calls it must make that check itself.
 
@@ -188,7 +189,7 @@ older versions and keep the rest of the record. A folder name can still identify
 or contain sensitive information. Disable recording in such folders.
 
 - Set `BTELEMETRY_OFF=1`, `BLOODTOOLS_TELEMETRY=0` or `BLOODTOOLS_NO_TELEMETRY=1` to
-  skip recording.
+  skip recording. Then no baseline file is written either.
 - `default_log_path()` uses `BLOODTOOLS_TELEMETRY_FILE`, then
   `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl`, then
   `$HOME/.cache/bloodtools/telemetry.jsonl`. Use a dedicated file in a trusted
@@ -203,8 +204,10 @@ or contain sensitive information. Disable recording in such folders.
   over `.1`. There is one backup. The writer first takes a non-blocking `flock` on the
   open file and checks that the path still names that file and that it is still full. So
   one writer rotates, and a late one cannot replace the full backup with a new log.
-- A writer that finds the lock taken does not wait. It appends to the full file, up to
-  32 KiB past the limit, and drops the record beyond that. Appends take no lock.
+- A writer that finds the lock taken does not wait. It appends to the full file until that
+  is 16 KiB past the limit, and then drops the record. Appends take no lock, so parallel
+  writers can pass that mark together. The other 16 KiB hold 32 of the longest records, which
+  keeps the file within 32 KiB past the limit.
 - On a filesystem without `flock`, rotation works without it and can race. Versions
   before 0.5.0 do not take the lock, so one old tool on the same log can still lose the
   backup. Update all tools that share a log. These logs are best effort.
@@ -363,17 +366,28 @@ fallback rate, is more than three standard deviations worse. Each `PulseAnomaly`
 `metric`, `severity` (`critical` from six deviations), `baseline`, `observed`, `z` and a
 `hint` about the likely cause.
 
-- The baseline is `telemetry.baseline.json` beside `telemetry.jsonl`, with mode `0600`. It
-  holds tool and command names, counts, means and variances. Both functions that use it
-  bring it up to date first, and no process runs in between.
-- `update_baseline(path, until_ts)` adds new records up to that second. Each counts once.
-  Pass a second that is already over.
+- The baseline is `telemetry.jsonl.baseline.json` beside `telemetry.jsonl`, with mode `0600`.
+  `baseline_path(path)` adds `.baseline.json` to the full name, so two logs never share one.
+  It holds tool and command names, counts, means and variances, and the device, inode, size
+  and a hash of the log files that it has read. Both functions that use it bring it up to
+  date, and no process runs in between.
+- The window never counts as normal, also when `update_baseline` already added its records.
+  The file keeps the state from before each generation of the log, and detection reads the
+  records up to the window again. Only records that two rotations removed stay in for good.
+- `update_baseline(path, until_ts)` adds new records up to that second. Each counts once,
+  also when it arrives late or shares its second with others. Pass a second that is already
+  over. An earlier second than last time takes nothing out.
+- A log with other bytes than before, for example one that was emptied in place, is a new
+  log. Its records are added to the history.
+- With recording switched off, `update_baseline` does nothing and returns the stored baseline.
+  `detect_anomalies` still answers, and writes no file. Both need `std.sys.Env` for this.
 - Old samples fade after 500 calls. One extreme call counts as four deviations at most.
 - A command needs 20 baseline calls. A rate alarm also needs 3 bad calls. The deviation is
   at least 10% of the mean for time and tokens, 5% for RSS, and 500 µs, 512 KiB or 16
   tokens, so a command without noise does not alarm on a small change.
-- A missing or damaged file is rebuilt from the log. A file that cannot be written costs
-  only time. Nothing here fails.
+- A missing, damaged or stale file, such as one without entries, is rebuilt from the log.
+  Without a file that can be written, the history is only as long as the log. Nothing here
+  fails.
 
 `flamegraphs_of(events)`, `fold_baseline(mut baseline, events)` and
 `anomalies_of(baseline, events)` do the same work on events in memory.

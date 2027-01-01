@@ -1,0 +1,181 @@
+namespace btelemetry
+
+// `n` calls of one command, one per second, that all take `us`.
+priv fn put_calls(mut text: str, n: i64, from: i64, us: u64) {
+    for i in 0..n {
+        let e = event("bgit", "status", from + i)
+        e.us = us
+        put(mut text, e)
+    }
+}
+
+// 20 calls of 10 ms, and then 100 of 20 ms in seconds 901 to 1000. That is 10 deviations.
+priv fn spike_log() -> str {
+    let text = ""
+    put_calls(mut text, 20, 800, 10000)
+    put_calls(mut text, 100, 901, 20000)
+    move text
+}
+
+test "an update never hides a regression in the window" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.write_text("log", spike_log())?
+        let want = detect_anomalies("log", 100, 1000)
+        assert metrics(want) == ["elapsed_us"] && near(want[0].z, 10.0) && want[0].baseline_calls == 20 && want[0].calls == 100
+        let want_json = std.json.encode(want)
+        for until in [999i64, 950, 1000, 5000] {
+            assert update_baseline("log", until).entries[0].calls >= 119
+            assert std.json.encode(detect_anomalies("log", 100, 1000)) == want_json
+        }
+        assert update_baseline("log", 1000).entries[0].calls == 120
+        // Also when the update came first, and after the log rotated inside the window.
+        std.sys.Fs.remove(baseline_path("log"))?
+        assert update_baseline("log", 999).entries[0].calls == 119
+        assert std.json.encode(detect_anomalies("log", 100, 1000)) == want_json
+        std.sys.Fs.rename("log", "log.1")?
+        assert std.json.encode(detect_anomalies("log", 100, 1000)) == want_json
+        let text = ""
+        put_calls(mut text, 100, 1001, 20000)
+        std.sys.write_text("log", text)?
+        for _ in 0u64..2 {
+            let found = detect_anomalies("log", 200, 1100)
+            assert metrics(found) == ["elapsed_us"] && found[0].calls == 200 && near(found[0].z, 10.0)
+            assert update_baseline("log", 1100).entries[0].calls == 220
+        }
+    }
+}
+
+test "history outlives the log that held it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        // Each round rotates, so the first records are gone from the third round on.
+        for round in 0i64..6 {
+            if round > 0 { std.sys.Fs.rename("log", "log.1")? }
+            let text = ""
+            put_calls(mut text, 30, round * 100, 10000)
+            std.sys.write_text("log", text)?
+            assert update_baseline("log", round * 100 + 99).entries[0].calls == 30 * (round + 1).to_u64()
+            assert detect_anomalies("log", 50, round * 100 + 99).is_empty()
+        }
+        std.sys.Fs.remove("log.1")?
+        std.sys.Fs.remove("log")?
+        assert update_baseline("log", 900).entries[0].calls == 180
+        // Both generations are new, as after two rotations without an update.
+        let text = ""
+        put_calls(mut text, 5, 700, 10000)
+        std.sys.write_text("log.1", text)?
+        std.sys.write_text("log", text)?
+        assert update_baseline("log", 900).entries[0].calls == 190
+        // Something empties the log in place. The inode stays, also when it grows again.
+        for (n, total) in [(2i64, 192u64), (40, 232)] {
+            text = ""
+            put_calls(mut text, n, 800 + n, 10000)
+            std.sys.write_text("log", text)?
+            for _ in 0u64..2 { assert update_baseline("log", 900).entries[0].calls == total }
+        }
+        std.sys.Fs.rename("log", "log.1")?
+        for _ in 0u64..2 { assert update_baseline("log", 900).entries[0].calls == 232 }
+    }
+}
+
+test "late records and equal seconds all count once" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let state = seed * 4001 + 3
+        let text = ""
+        put_calls(mut text, 30, 100, 10000)
+        std.sys.write_text("log", text)?
+        assert update_baseline("log", 129).entries[0].calls == 30
+        // One more in the newest second and one from before the first.
+        put_calls(mut text, 1, 129, 10000)
+        put_calls(mut text, 1, 90, 10000)
+        std.sys.write_text("log", text)?
+        for _ in 0u64..2 { assert update_baseline("log", 129).entries[0].calls == 32 }
+        // Records in any order, updates to any second, and one rotation.
+        let all = [100 + i for i in 0i64..30]
+        all.push(129)
+        all.push(90)
+        let highest = 129i64
+        for round in 0u64..40 {
+            if round == 20 {
+                std.sys.Fs.rename("log", "log.1")?
+                text = ""
+            }
+            for _ in 0..next_random(mut state) % 6 {
+                let ts = (next_random(mut state) % 400).to_i64()
+                all.push(ts)
+                put_calls(mut text, 1, ts, 10000)
+            }
+            std.sys.write_text("log", text)?
+            let until = (next_random(mut state) % 400).to_i64()
+            // The newest counted record sets how far an earlier second still reaches.
+            let reach = std.num.max(until, load_baseline("log").cursor_ts)
+            highest = std.num.max(highest, reach)
+            let want = 0u64
+            for ts in all { if ts <= reach { want += 1 } }
+            assert update_baseline("log", until).entries[0].calls == want
+            if next_random(mut state) % 3 == 0 { let _ = detect_anomalies("log", 50, until) }
+        }
+        assert load_baseline("log").cursor_ts <= highest
+        assert update_baseline("log", 400).entries[0].calls == all.len()
+    }
+}
+
+test "two logs never share a baseline" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert baseline_path("fixture") == "fixture.baseline.json" && baseline_path("fixture.jsonl") == "fixture.jsonl.baseline.json"
+        for (path, n) in [("fixture", 25i64), ("fixture.jsonl", 40)] {
+            let text = ""
+            put_calls(mut text, n, 1, 10000)
+            std.sys.write_text(path, text)?
+        }
+        for _ in 0u64..2 {
+            assert update_baseline("fixture", 99).entries[0].calls == 25
+            assert update_baseline("fixture.jsonl", 99).entries[0].calls == 40
+        }
+        reset_log("fixture")?
+        assert load_baseline("fixture").entries.is_empty() && load_baseline("fixture.jsonl").entries[0].calls == 40
+    }
+}
+
+test "a baseline without entries never hides a spike" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let text = spike_log()
+        std.sys.write_text("log", text)?
+        let want = std.json.encode(detect_anomalies("log", 100, 1000))
+        let b = load_baseline("log")
+        assert b.entries.len() == 1 && b.logs.len() == 1 && b.logs[0].offset == text.len()
+        b.cursor_ts = 1000
+        b.entries.clear()
+        std.sys.write_text(baseline_path("log"), std.json.encode(b))?
+        assert load_baseline("log").cursor_ts == 0
+        assert std.json.encode(detect_anomalies("log", 100, 1000)) == want && load_baseline("log").entries[0].calls == 20
+    }
+}
+
+test "no opt out writes a baseline and detection still works" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("events")?
+        let file = baseline_path(path)
+        std.sys.write_text(path, spike_log())?
+        for (name, off) in [("BTELEMETRY_OFF", "1"), ("BLOODTOOLS_TELEMETRY", "0"), ("BLOODTOOLS_NO_TELEMETRY", "1")] {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set(name, off)
+                assert update_baseline(path, 999).entries.is_empty()
+                assert metrics(detect_anomalies(path, 100, 1000)) == ["elapsed_us"]
+                assert !std.sys.Fs.exists(file)? && std.sys.Fs.list(tmp.path())?.len() == 1
+            }
+            // An existing file keeps its bytes and its inode.
+            provide { std.sys.Env.Test } { assert update_baseline(path, 850).entries[0].calls == 20 }
+            let text = std.sys.Fs.read_text(file)?
+            let inode = std.sys.Fs.stat(file)?.inode
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set(name, off)
+                assert update_baseline(path, 999).entries[0].calls == 20
+                assert detect_anomalies(path, 10, 1000).is_empty() && metrics(detect_anomalies(path, 100, 1000)) == ["elapsed_us"]
+            }
+            assert std.sys.Fs.read_text(file)? == text && std.sys.Fs.stat(file)?.inode == inode
+            std.sys.Fs.remove(file)?
+        }
+    }
+}

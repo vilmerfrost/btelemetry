@@ -22,12 +22,30 @@ pub struct BaselineEntry {
     pub cold_rate: Moments = Moments {},
 }
 
-/// The file beside the log. Records up to `cursor_ts` are already in the entries.
+/// One generation of the log that is in the baseline, and where reading it stopped.
+@derive(std.Json)
+pub struct BaselineLog {
+    pub dev: u64,
+    pub inode: u64,
+    pub backup: bool = false,
+    /// Bytes read so far. A shorter file is a new log, also with the same inode.
+    pub offset: u64,
+    /// A hash of both ends of those bytes.
+    pub ends: u64,
+    /// The entries below hold this generation already, so its records do not count again.
+    pub spent: bool = false,
+    /// The baseline before the first record of this generation.
+    pub before: Vec<BaselineEntry> = [],
+}
+
+/// The file beside the log. `cursor_ts` is the time of the newest record in the entries.
 @derive(std.Json)
 pub struct PulseBaseline {
-    pub version: u64 = 1,
+    pub version: u64 = BASELINE_VERSION,
     pub cursor_ts: i64 = 0,
     pub entries: Vec<BaselineEntry> = [],
+    /// The generations in the entries, the oldest first.
+    pub logs: Vec<BaselineLog> = [],
 }
 
 /// One measure of a command that is more than three standard deviations worse than normal.
@@ -53,7 +71,9 @@ priv const ROLLING: u64 = 500
 // Fewer calls than this do not show what is normal.
 priv const BASELINE_MIN: u64 = 20
 priv const BASELINE_ROWS: u64 = 1024
-priv const BASELINE_BYTES: u64 = 2097152
+// Room for three full lists of entries: the finished one and one before each generation.
+priv const BASELINE_BYTES: u64 = 4194304
+priv const BASELINE_VERSION: u64 = 2
 // A rate needs this many bad calls, because one failure proves nothing.
 priv const RATE_MIN: u64 = 3
 priv const ALARM_Z: f64 = 3.0
@@ -116,11 +136,10 @@ pub fn fold_baseline(mut b: PulseBaseline, events: Vec<TelemetryEvent>) {
     for e in events { fold_event(mut b, mut index, e) }
 }
 
-/// `telemetry.jsonl` has its baseline in `telemetry.baseline.json`. Empty for an empty path.
+/// The baseline of a log is the file with `.baseline.json` after its full name, so two logs
+/// never share one. Empty for an empty path.
 pub fn baseline_path(log_path: str) -> str {
-    if log_path.is_empty() { return "" }
-    let stem = if log_path.ends_with(".jsonl") { log_path[0..log_path.len() - 6] } else { log_path[0..] }
-    "$stem.baseline.json"
+    if log_path.is_empty() { "" } else { "$log_path.baseline.json" }
 }
 
 priv fn is_sane(m: Moments) -> bool {
@@ -132,15 +151,21 @@ priv fn is_entry(e: BaselineEntry) -> bool {
         is_sane(e.est_tokens) && is_sane(e.error_rate) && is_sane(e.fallback_rate) && is_sane(e.cold_rate)
 }
 
-/// Reads the baseline of a log. A missing, linked, damaged or newer file gives an empty one,
-/// which the next update fills from the log again.
+// A position in the log without entries, or entries without a position, is a stale file.
+priv fn is_baseline(b: PulseBaseline) -> bool {
+    if b.version != BASELINE_VERSION || b.entries.is_empty() || b.logs.is_empty() || b.logs.len() > 2 { return false }
+    for e in b.entries { if !is_entry(e) { return false } }
+    for g in b.logs { for e in g.before { if !is_entry(e) { return false } } }
+    true
+}
+
+/// Reads the baseline of a log. A missing, linked, damaged, stale, older or newer file gives an
+/// empty one, which the next update fills from the log again.
 pub fn load_baseline(log_path: str) -> PulseBaseline needs { std.sys.Fs } {
     let data = std.sys.Fs.read_regular_bounded_nofollow(baseline_path(log_path), BASELINE_BYTES) ?? return PulseBaseline {}
     let text = data.to_str() ?? return PulseBaseline {}
     let b = std.json.decode<PulseBaseline>(text) ?? return PulseBaseline {}
-    if b.version != 1 { return PulseBaseline {} }
-    for e in b.entries { if !is_entry(e) { return PulseBaseline {} } }
-    move b
+    if is_baseline(b) { move b } else { PulseBaseline {} }
 }
 
 // A rename replaces the file, so a reader sees the old or the new one. Two updates at once
@@ -167,43 +192,153 @@ priv fn trim_entries(mut b: PulseBaseline) {
     b.entries.sort_by(|x, y| first_of([x.tool.cmp(y.tool), x.cmd.cmp(y.cmd)]))
 }
 
-// One pass over the log. Records after the cursor and up to `until_ts` enter the baseline.
-// Later ones up to `now_ts` go to `recent`. Selftest records do neither.
-priv fn advance(path: str, until_ts: i64, now_ts: i64, mut recent: Vec<TelemetryEvent>) -> PulseBaseline needs { std.sys.Fs } {
-    let b = load_baseline(path)
-    if until_ts <= b.cursor_ts && now_ts <= until_ts { return move b }
-    let index = index_entries(b)
-    let cursor = b.cursor_ts
-    let newest = cursor
-    each_logged(path) { row =>
-        if row.ts > cursor && row.ts <= until_ts && !is_selftest_row(row) {
-            fold_event(mut b, mut index, event_of(row))
-            newest = std.num.max(newest, row.ts)
+// One generation of the log, read through a single descriptor, so the bytes belong to the inode.
+priv struct LogFile {
+    dev: u64,
+    inode: u64,
+    backup: bool,
+    data: std.bytes.Bytes,
+}
+
+// The generations that exist, the backup first.
+priv fn read_generations(path: str) -> Vec<LogFile> needs { std.sys.Fs } {
+    let out = Vec.new<LogFile>()
+    if path.is_empty() { return move out }
+    for suffix in [".1", ""] {
+        let fd = std.sys.Fs.open("$path$suffix", .ReadNonBlockNoFollow) ?? continue
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd) ?? continue
+        let data = std.sys.Fs.read_regular_bounded_fd(fd, LOG_CAP + 65536) ?? continue
+        out.push(LogFile { dev: st.dev, inode: st.inode, backup: !suffix.is_empty(), data: move data })
+    }
+    move out
+}
+
+// A hash of both ends of `data`. A filesystem can give the inode of a removed log to the next
+// one, and a log can be emptied in place. Neither keeps these bytes.
+@overflow(wrap)
+priv fn ends_hash(data: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for c in data[0..std.num.min(data.len(), 1024)] { h = (h ^ c.to_u64()) * 1099511628211 }
+    for c in data[data.len().saturating_sub(1024)..] { h = (h ^ c.to_u64()) * 1099511628211 }
+    h
+}
+
+// The bytes read before are still there, so the file has only grown since.
+priv fn has_grown(g: BaselineLog, f: LogFile) -> bool {
+    g.offset <= f.data.len() && g.ends == ends_hash(f.data.view_range(0, g.offset))
+}
+
+// Which of `logs` each file is. A rotation keeps the inode and changes the name. A tool that
+// saves a copy over the log keeps the name and changes the inode.
+priv fn known_logs(logs: Vec<BaselineLog>, files: Vec<LogFile>) -> Vec<Option<u64>> {
+    let out = Vec.filled<Option<u64>>(files.len(), .None)
+    for moved in [true, false] {
+        for i in 0..files.len() {
+            let f = files[i]
+            for k in 0..logs.len() {
+                let g = logs[k]
+                let fits = if moved { g.dev == f.dev && g.inode == f.inode } else { g.backup == f.backup }
+                if fits && out[i].is_none() && !out.contains(.Some(k)) && has_grown(g, f) { out[i] = .Some(k) }
+            }
         }
-        if row.ts > until_ts && row.ts <= now_ts && !is_selftest_row(row) { recent.push(event_of(row)) }
     }
-    if newest > cursor {
-        b.cursor_ts = newest
-        trim_entries(mut b)
-        // Without the file the next call only has to read the log again.
-        try { save_baseline(path, b)? } catch { std.sys.IoError { .. } => return move b }
+    move out
+}
+
+// The baseline of every record up to `until_ts`, whatever `b` already holds. A fold cannot be
+// undone, so this starts from the state before the oldest known generation and reads the
+// records again. That counts each one once in any time order, and leaves out later ones that
+// `b` has in it. Only when a known generation is gone do the finished entries count as history.
+priv fn baseline_until(b: PulseBaseline, files: Vec<LogFile>, until_ts: i64) -> PulseBaseline {
+    let known = known_logs(b.logs, files)
+    let first = b.logs.len()
+    for k in known { if k is .Some(i) { first = std.num.min(first, i) } }
+    let whole = first < b.logs.len()
+    for i in first..b.logs.len() { if !known.contains(.Some(i)) { whole = false } }
+    let out = PulseBaseline {
+        cursor_ts: b.cursor_ts,
+        entries: if whole { b.logs[first].before.clone() } else { b.entries.clone() },
     }
-    move b
+    for i in 0..files.len() {
+        let f = files[i]
+        let spent = if known[i] is .Some(k) { !whole || b.logs[k].spent } else { false }
+        out.logs.push(BaselineLog {
+            dev: f.dev, inode: f.inode, backup: f.backup, offset: f.data.len(), ends: ends_hash(f.data), spent,
+            before: out.entries.clone(),
+        })
+        if spent { continue }
+        let index = index_entries(out)
+        let newest = out.cursor_ts
+        let malformed = 0u64
+        each_row(f.data, mut malformed) { row =>
+            if row.ts <= until_ts && !is_selftest_row(row) {
+                fold_event(mut out, mut index, event_of(row))
+                newest = std.num.max(newest, row.ts)
+            }
+        }
+        out.cursor_ts = newest
+        trim_entries(mut out)
+    }
+    move out
+}
+
+priv fn total_calls(b: PulseBaseline) -> u64 {
+    let n = 0u64
+    for e in b.entries { n = n.saturating_add(e.calls) }
+    n
+}
+
+priv fn has_same_logs(a: PulseBaseline, b: PulseBaseline) -> bool {
+    if a.logs.len() != b.logs.len() { return false }
+    for i in 0..a.logs.len() {
+        if a.logs[i].dev != b.logs[i].dev || a.logs[i].inode != b.logs[i].inode { return false }
+    }
+    true
+}
+
+// Writes the file when it has something new. Without it the next call only has less history.
+priv fn store_baseline(path: str, old: PulseBaseline, b: PulseBaseline) needs { std.sys.Fs } {
+    if b.entries.is_empty() { return }
+    if b.cursor_ts == old.cursor_ts && total_calls(b) == total_calls(old) && has_same_logs(b, old) { return }
+    try { save_baseline(path, b)? } catch { std.sys.IoError { .. } => return }
 }
 
 /// Adds every new record up to `until_ts` to the baseline file and returns the baseline. Each
-/// record counts once. Records hold whole seconds, so pass a second that is already over.
-/// A file that cannot be written does not fail the call.
-pub fn update_baseline(path: str, until_ts: i64) -> PulseBaseline needs { std.sys.Fs } {
-    let recent = Vec.new<TelemetryEvent>()
-    advance(path, until_ts, until_ts, mut recent)
+/// record counts once, also one that arrives late or shares its second with others. Records
+/// hold whole seconds, so pass a second that is already over. An earlier second than last time
+/// takes nothing out. A file that cannot be written does not fail the call. With recording
+/// switched off this writes nothing and returns the stored baseline.
+pub fn update_baseline(path: str, until_ts: i64) -> PulseBaseline needs { std.sys.Env, std.sys.Fs } {
+    let old = load_baseline(path)
+    if is_opted_out() { return move old }
+    let files = read_generations(path)
+    if files.is_empty() { return move old }
+    let b = baseline_until(old, files, if old.entries.is_empty() { until_ts } else { std.num.max(until_ts, old.cursor_ts) })
+    store_baseline(path, old, b)
+    move b
 }
 
-/// Compares the last `window_s` seconds with the baseline of everything before them, which it
-/// first brings up to date. The most unusual measure comes first.
-pub fn detect_anomalies(path: str, window_s: i64, now_ts: i64) -> Vec<PulseAnomaly> needs { std.sys.Fs } {
+/// Compares the last `window_s` seconds with the baseline of everything before them. The window
+/// never counts as normal, also when `update_baseline` already added it. The most unusual
+/// measure comes first. Brings the file up to date, unless recording is switched off.
+pub fn detect_anomalies(path: str, window_s: i64, now_ts: i64) -> Vec<PulseAnomaly> needs { std.sys.Env, std.sys.Fs } {
+    let until_ts = now_ts.saturating_sub(std.num.max(window_s, 1))
+    let old = load_baseline(path)
+    let files = read_generations(path)
+    let b = baseline_until(old, files, until_ts)
+    if !files.is_empty() && !is_opted_out() {
+        if old.entries.is_empty() || until_ts >= old.cursor_ts { store_baseline(path, old, b) }
+        // The file is ahead of this window. Keep its records, but follow a rotation.
+        else if !has_same_logs(old, b) { store_baseline(path, old, baseline_until(old, files, old.cursor_ts)) }
+    }
     let recent = Vec.new<TelemetryEvent>()
-    let b = advance(path, now_ts.saturating_sub(std.num.max(window_s, 1)), now_ts, mut recent)
+    for f in files {
+        let malformed = 0u64
+        each_row(f.data, mut malformed) { row =>
+            if row.ts > until_ts && row.ts <= now_ts && !is_selftest_row(row) { recent.push(event_of(row)) }
+        }
+    }
     anomalies_of(b, recent)
 }
 

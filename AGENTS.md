@@ -17,14 +17,16 @@ symbols with `blood show` and check `blood map --hotspots`.
   0.1.0 bytes. Write span IDs only inside a trace.
 - Rotate only while holding the `flock` of the open file, and check device,
   inode and size again under it. Never wait for the lock. Keep `LOG_SLACK`
-  below the 64 KiB that readers allow past the cap. After a change, run many
-  processes against a nearly full log on both targets. The backup must stay a
-  full generation, with no malformed line.
+  below the 64 KiB that readers allow past the cap, and `LOG_MARGIN` wide
+  enough for many writes at once: one record is too little. After a change, run
+  many processes against a nearly full log on both targets. The backup must
+  stay a full generation, with no malformed line.
 - `safe_project` is the one rule for project names in the writer and both
   readers. Redact an old record and never count it as malformed. Build test
   tokens from parts, so that no source file holds one.
 - Skip file calls on `HOME` when the working directory is below it. A home
-  directory on a network made each write take milliseconds.
+  directory on a network made each write take milliseconds. Never fold `..` in
+  `HOME` as text: after a link it names another directory. Use `Fs.resolve`.
 - Exclude selftest, torture, mutation and synthetic temp-fixture runs from
   production summaries by default (`selftest_excluded` in `StatsSummary`,
   `include_selftest` / `only_selftest` in `StatsQuery`,
@@ -48,7 +50,11 @@ symbols with `blood show` and check `blood map --hotspots`.
 - Walk call trees with loops and never with recursion. Any parent links, also
   damaged ones, must give each call exactly once.
 - Keep the baseline free of project names and account labels. Each record
-  counts once, and a file error must never reach the caller.
+  counts once, and a file error must never reach the caller. Never choose
+  records by comparing times with the last update: late ones and equal seconds
+  get lost. A fold cannot be undone, so `baseline_until` starts from the state
+  before a log generation, and the detection window stays out of it. Write no
+  baseline when `is_opted_out`. Raise `BASELINE_VERSION` with the file layout.
 - `retry_label` mirrors the retry rules of the bloodtools shims. Change both
   together.
 - Use isolated temporary logs for tests. Update the README and regression
